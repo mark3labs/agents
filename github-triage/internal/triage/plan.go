@@ -299,7 +299,7 @@ func mentionedIssues(ctx context.Context, c *Config, s *Snapshot) ([]string, err
 		n, _ := strconv.Atoi(m[1])
 		add(c.Repo, n)
 	}
-	_, g, err := Client()
+	g, err := ClientFor(c)
 	if err != nil {
 		return nil, err
 	}

@@ -2,10 +2,25 @@
 #
 # GITHUB_TOKEN always comes from the environment (or .env), never from this
 # file. It needs Pull requests: write, Issues: write, Actions: write and
-# Metadata: read on the target repository. GITHUB_REPO, TRIAGE_DRY_RUN and
-# TRIAGE_DB override the matching fields below.
+# Metadata: read on every repository named below. GITHUB_REPO, TRIAGE_DRY_RUN
+# and TRIAGE_DB override the matching fields below.
 
+# The repository to watch.
 repo: owner/name
+
+# To watch several, use a repos list instead of repo. An entry is a name, or
+# a mapping with repo: and whatever should differ for that repository. Any
+# setting in this file except poll_cron and state_path can go in an entry;
+# what an entry leaves out comes from the rest of this file. In a section
+# such as ci:, only the keys the entry names change. A list, such as labels:,
+# replaces the shared list whole.
+#
+# repos:
+#   - your-org/first
+#   - repo: your-org/second
+#     dry_run: false
+#     linked_issue: {enabled: false}
+#     maintainers: [alice]
 
 # Every 10 minutes. Five-field cron, UTC.
 poll_cron: "*/10 * * * *"
@@ -15,8 +30,8 @@ poll_cron: "*/10 * * * *"
 # triaged again for real when dry_run goes false.
 dry_run: true
 
-# Agent runs started per poll. The rest wait for the next poll, so a large
-# backlog drains gradually.
+# Agent runs started per poll, for each repository. The rest wait for the
+# next poll, so a large backlog drains gradually.
 max_prs_per_poll: 10
 
 # State lives here, beside the BONNIE journal.

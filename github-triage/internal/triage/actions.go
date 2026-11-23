@@ -42,38 +42,76 @@ type runCtx struct {
 	plan *Plan
 }
 
-func open(ctx context.Context, runID string, pr int, needPlan bool) (*runCtx, error) {
-	c, g, err := Client()
+// open loads the run's stored plan, with the config and client of the
+// repository the plan is for. The plan says which repository a run works
+// on, so the tools that carry it out take only a PR number.
+func open(ctx context.Context, runID string, pr int) (*runCtx, error) {
+	s, err := Get()
 	if err != nil {
 		return nil, err
 	}
-	st, err := OpenStore(c)
+	st, err := OpenStore(s)
 	if err != nil {
 		return nil, err
 	}
-	rc := &runCtx{c: c, g: g, st: st}
-	if !needPlan {
-		return rc, nil
-	}
-	if rc.plan, err = st.Plan(ctx, runID); err != nil {
+	plan, err := st.Plan(ctx, runID)
+	if err != nil {
 		return nil, err
 	}
-	if rc.plan == nil {
+	if plan == nil {
 		return nil, errResult("call inspect_pr first; this run has no plan")
 	}
-	if rc.plan.Number != pr {
-		return nil, errResult(fmt.Sprintf("this run triages PR #%d, not #%d", rc.plan.Number, pr))
+	if plan.Number != pr {
+		return nil, errResult(fmt.Sprintf("this run triages PR #%d in %s, not #%d", plan.Number, plan.Repo, pr))
 	}
-	return rc, nil
+	c, ok := s.Repo(plan.Repo)
+	if !ok {
+		return nil, errResult(fmt.Sprintf("%s is no longer a watched repository; stop here", plan.Repo))
+	}
+	g, err := ClientFor(c)
+	if err != nil {
+		return nil, err
+	}
+	return &runCtx{c: c, g: g, st: st, plan: plan}, nil
+}
+
+// watched picks the repository a run names. An empty name is the only
+// repository, when there is only one.
+func (s *Settings) watched(repo string) (*Config, error) {
+	if repo == "" && len(s.Repos) == 1 {
+		return s.Repos[0], nil
+	}
+	if c, ok := s.Repo(repo); ok {
+		return c, nil
+	}
+	names := strings.Join(s.Names(), ", ")
+	if repo == "" {
+		return nil, errResult("repo is required; this agent watches " + names)
+	}
+	return nil, errResult(fmt.Sprintf("%q is not a watched repository; this agent watches %s", repo, names))
 }
 
 // Inspect fetches a PR, runs the policy and its decisions, stores the plan
-// for the run and returns it as JSON for the model.
-func Inspect(ctx context.Context, scope bonnie.ToolScope, pr int) (string, error) {
-	rc, err := open(ctx, scope.RunID, pr, false)
+// for the run and returns it as JSON for the model. repo may be empty when
+// one repository is watched.
+func Inspect(ctx context.Context, scope bonnie.ToolScope, repo string, pr int) (string, error) {
+	s, err := Get()
 	if err != nil {
 		return "", err
 	}
+	c, err := s.watched(repo)
+	if err != nil {
+		return "", err
+	}
+	g, err := ClientFor(c)
+	if err != nil {
+		return "", err
+	}
+	st, err := OpenStore(s)
+	if err != nil {
+		return "", err
+	}
+	rc := &runCtx{c: c, g: g, st: st}
 	if !rc.c.DryRun {
 		if err := rc.g.EnsureLabels(ctx, rc.c); err != nil {
 			return "", fmt.Errorf("triage: sync labels: %w", err)
@@ -137,7 +175,7 @@ func Inspect(ctx context.Context, scope bonnie.ToolScope, pr int) (string, error
 // choices, and removes managed labels that no longer apply. Area labels are
 // only ever added: one a human put on stays.
 func SetLabels(ctx context.Context, runID string, pr int, typ string, areas []string) (string, error) {
-	rc, err := open(ctx, runID, pr, true)
+	rc, err := open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}
@@ -196,7 +234,7 @@ func SetLabels(ctx context.Context, runID string, pr int, typ string, areas []st
 // ClosePR posts the configured close comment, plus an optional note from
 // the agent, and closes the PR. The plan must call for this close.
 func ClosePR(ctx context.Context, runID string, pr int, reason, note string) (string, error) {
-	rc, err := open(ctx, runID, pr, true)
+	rc, err := open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}
@@ -235,7 +273,7 @@ func ClosePR(ctx context.Context, runID string, pr int, reason, note string) (st
 // ApproveCI approves the plan's pending workflow runs, after checking each
 // one still waits for approval on the same head commit.
 func ApproveCI(ctx context.Context, runID string, pr int) (string, error) {
-	rc, err := open(ctx, runID, pr, true)
+	rc, err := open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}
@@ -277,7 +315,7 @@ func ApproveCI(ctx context.Context, runID string, pr int) (string, error) {
 // Nudge posts one reminder to the PR author. The agent writes the message;
 // the plan must call for a nudge.
 func Nudge(ctx context.Context, runID string, pr int, message string) (string, error) {
-	rc, err := open(ctx, runID, pr, true)
+	rc, err := open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}
@@ -307,7 +345,7 @@ func Nudge(ctx context.Context, runID string, pr int, message string) (string, e
 // FlagDuplicate posts the configured possible-duplicate comment, with an
 // optional note from the agent. The plan must have found duplicates.
 func FlagDuplicate(ctx context.Context, runID string, pr int, note string) (string, error) {
-	rc, err := open(ctx, runID, pr, true)
+	rc, err := open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}
@@ -335,7 +373,7 @@ func FlagDuplicate(ctx context.Context, runID string, pr int, note string) (stri
 
 // Finish records the triage as done once every required action is recorded.
 func Finish(ctx context.Context, runID string, pr int, summary string) (string, error) {
-	rc, err := open(ctx, runID, pr, true)
+	rc, err := open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}

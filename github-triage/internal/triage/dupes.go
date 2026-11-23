@@ -31,11 +31,11 @@ const maxPool = 40
 
 var (
 	filesMu    sync.Mutex
-	filesCache = map[string][]string{} // "number@sha" -> changed paths
+	filesCache = map[string][]string{} // "owner/name#number@sha" -> changed paths
 )
 
 func cachedFiles(ctx context.Context, g *GitHub, pr *PR) ([]string, error) {
-	k := itoa(pr.Number) + "@" + pr.Head.SHA
+	k := g.owner + "/" + g.name + "#" + itoa(pr.Number) + "@" + pr.Head.SHA
 	filesMu.Lock()
 	f, ok := filesCache[k]
 	filesMu.Unlock()

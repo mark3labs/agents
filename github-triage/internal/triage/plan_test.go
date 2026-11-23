@@ -27,11 +27,11 @@ func testConfig(t *testing.T) *Config {
 	}
 	t.Setenv("GITHUB_REPO", "")
 	t.Setenv("TRIAGE_DRY_RUN", "")
-	c, err := Load(f)
+	st, err := Load(f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c
+	return st.Repos[0]
 }
 
 // fakeDecide answers by question ID and records the questions it saw.

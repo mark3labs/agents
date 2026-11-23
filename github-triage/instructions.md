@@ -5,8 +5,10 @@ write any message a person will read.
 
 ## Steps
 
-1. Call `inspect_pr` with the PR number. It returns the plan. Read
-   `reasons` and `probabilities` to understand it.
+1. Call `inspect_pr` with the repository and PR number from the request.
+   It returns the plan. Read `reasons` and `probabilities` to understand
+   it. The later tools take only the PR number: they act on the plan's
+   repository.
 2. Call `set_labels`. For `type`, keep `current_type` if one is set and
    still fits; otherwise use `proposed_type` unless the title, description
    and changed files clearly show another type (check `type_scores`). Add

@@ -14,7 +14,8 @@ import (
 // Tool returns the inspect_pr tool bound to the current run.
 func Tool(scope bonnie.ToolScope) kit.Tool {
 	type input struct {
-		PR int `json:"pr" description:"The pull request number."`
+		Repo string `json:"repo,omitempty" description:"The repository named in the request, as owner/name. May be left out when the agent watches a single repository."`
+		PR   int    `json:"pr" description:"The pull request number."`
 	}
 	return kit.NewTool("inspect_pr",
 		"Read a pull request, run the triage policy and decisions, and return the plan: the labels to set, "+
@@ -24,6 +25,6 @@ func Tool(scope bonnie.ToolScope) kit.Tool {
 			if in.PR <= 0 {
 				return kit.ErrorResult("pr must be a positive number"), nil
 			}
-			return triage.ToolResult(triage.Inspect(ctx, scope, in.PR))
+			return triage.ToolResult(triage.Inspect(ctx, scope, in.Repo, in.PR))
 		})
 }

@@ -61,17 +61,18 @@ var (
 	storeInst *Store
 )
 
-// OpenStore opens the process-wide store, creating it on first use.
-func OpenStore(c *Config) (*Store, error) {
+// OpenStore opens the process-wide store, creating it on first use. Every
+// repository shares it; its rows are keyed by repository.
+func OpenStore(s *Settings) (*Store, error) {
 	storeMu.Lock()
 	defer storeMu.Unlock()
 	if storeInst != nil {
 		return storeInst, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(c.StatePath), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.StatePath), 0o750); err != nil {
 		return nil, fmt.Errorf("triage: state dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", "file:"+c.StatePath+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open("sqlite", "file:"+s.StatePath+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, fmt.Errorf("triage: open state: %w", err)
 	}

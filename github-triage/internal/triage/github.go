@@ -49,19 +49,25 @@ func NewGitHub(c *Config) (*GitHub, error) {
 }
 
 var (
-	ghOnce sync.Once
-	ghInst *GitHub
-	ghErr  error
+	ghMu      sync.Mutex
+	ghClients = map[string]*GitHub{}
 )
 
-// Client returns the process-wide client for the configured repository.
-func Client() (*Config, *GitHub, error) {
-	c, err := Get()
-	if err != nil {
-		return nil, nil, err
+// ClientFor returns the process-wide client of a repository, so its cached
+// login and label check last as long as the process.
+func ClientFor(c *Config) (*GitHub, error) {
+	ghMu.Lock()
+	defer ghMu.Unlock()
+	k := strings.ToLower(c.Repo)
+	if g := ghClients[k]; g != nil {
+		return g, nil
 	}
-	ghOnce.Do(func() { ghInst, ghErr = NewGitHub(c) })
-	return c, ghInst, ghErr
+	g, err := NewGitHub(c)
+	if err != nil {
+		return nil, err
+	}
+	ghClients[k] = g
+	return g, nil
 }
 
 // User is a GitHub account.

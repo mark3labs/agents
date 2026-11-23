@@ -1,8 +1,8 @@
 # github-triage
 
-A [BONNIE](https://go-bonnie.dev) agent that keeps a GitHub repository's pull
-requests triaged. It polls the repo on a schedule. It does not use webhooks or
-the GitHub channel.
+A [BONNIE](https://go-bonnie.dev) agent that keeps the pull requests of one or
+more GitHub repositories triaged. It polls them on a schedule. It does not use
+webhooks or the GitHub channel.
 
 On every PR it:
 
@@ -20,7 +20,7 @@ On every PR it:
 ## How it works
 
 ```
-every 10 min ──► poll: list open PRs, compare with saved state
+every 10 min ──► poll each repo: list open PRs, compare with saved state
                    │
                    │  only PRs that are new, have new human activity,
                    │  new CI results or merge conflicts, or a nudge due
@@ -68,6 +68,8 @@ count as changes, so it never re-triages itself.
    repo: your-org/your-repo
    ```
 
+   For more than one, see [Several repositories](#several-repositories).
+
 2. **Set credentials** in the environment or `.env`:
 
    ```sh
@@ -103,7 +105,7 @@ real after you switch.
 ## Token
 
 Use a fine-grained token, ideally from a dedicated bot account, with access to
-the one repository:
+every repository the agent watches:
 
 | Permission | Why |
 | --- | --- |
@@ -136,8 +138,43 @@ commented. The ones you're most likely to change:
 | `exempt_labels` | `triage: keep open` | Add this label to a PR to stop auto-close |
 | `labels` | — | The full label set; add your own area labels here |
 
-Environment overrides: `GITHUB_REPO`, `TRIAGE_DRY_RUN`, `TRIAGE_DB` and
-`TRIAGE_CONFIG` (the config file path).
+Environment overrides: `GITHUB_REPO`, `TRIAGE_DRY_RUN` (applies to every
+repository), `TRIAGE_DB` and `TRIAGE_CONFIG` (the config file path).
+
+### Several repositories
+
+To watch more than one repository, replace `repo` with a `repos` list:
+
+```yaml
+repos:
+  - your-org/first
+  - repo: your-org/second
+    dry_run: false
+    linked_issue: {enabled: false}
+    maintainers: [alice]
+```
+
+An entry is a name, or a mapping with `repo:` and the settings that differ for
+that repository. The rest of `triage.yaml` is shared: it applies to each
+repository unless its entry says otherwise.
+
+- Any setting can go in an entry except `poll_cron` and `state_path`, which
+  belong to the whole agent.
+- In a section such as `ci:` or `promotional:`, an entry changes only the keys
+  it names.
+- A list, such as `labels:` or `exempt_labels:`, replaces the shared list
+  whole. A repository with its own labels restates the full set, roles
+  included.
+
+One poll covers every repository, and each PR still gets its own run.
+`max_prs_per_poll` counts per repository. A repository that can't be read (a
+typo, or a token without access) doesn't stop the others: the error is logged,
+and a poll with nothing else to start fails with it, so it shows in
+`schedules history poll-prs`.
+
+`GITHUB_REPO` takes one repository or several separated by commas, and
+replaces the list in the file. A repository it names that has an entry under
+`repos` keeps that entry's settings.
 
 ### Default labels
 
@@ -159,7 +196,7 @@ by editing its entry:
 labels:
   - {name: "waiting on author", role: awaiting-author, group: status, color: fbca04}
   - {name: "needs review",      role: awaiting-review, group: status, color: 0e8a16}
-  - {name: spam?,               role: possible-spam,   group: triage, color: e99695}
+  - {name: "spam?",             role: possible-spam,   group: triage, color: e99695}
 ```
 
 Each of these roles must be on exactly one label: `awaiting-author`, `awaiting-review`,
@@ -176,7 +213,7 @@ Type and area labels have no role; the `type` and `area` groups mark them.
 
 Two things to watch when adapting the label set to an existing repo:
 
-- **Quote names that contain `": "`**, for example
+- **Quote names that contain `": "` or a `?`**, for example
   `{name: "status: needs submitter response", role: awaiting-author, group: status}`.
   Unquoted, YAML can't read it.
 - **Leave out labels you manage by hand** (such as "wontfix"), or put them in a
@@ -250,13 +287,15 @@ rules.
 
 ## Limits worth knowing
 
-- One repository per agent. Run a second copy for a second repository.
+- Every repository shares one token. A fine-grained token belongs to one
+  owner, so repositories under different owners need a token that reaches all
+  of them, or one copy of the agent per owner.
 - Each poll starts at most `max_prs_per_poll` (default 10) runs, so a large
   backlog drains over several polls.
 - CI results and merge conflicts don't change a PR's "last updated" time, so
   every poll reads them for every open PR: about three API calls per open PR.
   With 100 open PRs and a 10-minute poll, that's roughly 1,800 of the token's
-  5,000 calls per hour.
+  5,000 calls per hour. Open PRs in every watched repository count together.
 - Questions to a human are switched off. These are background runs, and a run
   waiting on an answer would block every later poll.
 - Comments and closes are safe to retry: before posting, it checks for its own

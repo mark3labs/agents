@@ -41,13 +41,39 @@ type Label struct {
 	Description string `yaml:"description"`
 }
 
-// Config is triage.yaml after environment overrides.
+// Settings is triage.yaml after environment overrides: what the process
+// shares, and one Config per watched repository.
+type Settings struct {
+	PollCron  string
+	StatePath string
+	Repos     []*Config
+}
+
+// Repo returns the config of a watched repository.
+func (s *Settings) Repo(name string) (*Config, bool) {
+	for _, c := range s.Repos {
+		if strings.EqualFold(c.Repo, name) {
+			return c, true
+		}
+	}
+	return nil, false
+}
+
+// Names lists the watched repositories in file order.
+func (s *Settings) Names() []string {
+	out := make([]string, len(s.Repos))
+	for i, c := range s.Repos {
+		out[i] = c.Repo
+	}
+	return out
+}
+
+// Config is the settings of one repository: the top level of triage.yaml
+// with that repository's entry under repos laid over it.
 type Config struct {
 	Repo          string   `yaml:"repo"`
-	PollCron      string   `yaml:"poll_cron"`
 	DryRun        bool     `yaml:"dry_run"`
 	MaxPRsPerPoll int      `yaml:"max_prs_per_poll"`
-	StatePath     string   `yaml:"state_path"`
 	Maintainers   []string `yaml:"maintainers"`
 	ExemptAuthors []string `yaml:"exempt_authors"`
 	// ExemptMaintainers keeps maintainers' PRs out of the close rules. It
@@ -97,7 +123,7 @@ const DefaultPollCron = "*/10 * * * *"
 
 var (
 	loadOnce sync.Once
-	loaded   *Config
+	loaded   *Settings
 	loadErr  error
 )
 
@@ -110,54 +136,141 @@ func ConfigPath() string {
 }
 
 // Get loads the config once per process.
-func Get() (*Config, error) {
+func Get() (*Settings, error) {
 	loadOnce.Do(func() { loaded, loadErr = Load(ConfigPath()) })
 	return loaded, loadErr
 }
 
 // Load reads and validates a config file and applies environment overrides.
-func Load(file string) (*Config, error) {
+//
+// The file names its repositories with repo (one) or repos (several). An
+// entry under repos is a name, or a mapping with repo and any per-repository
+// settings: the file is decoded once per repository and the entry on top of
+// it, so a key the entry leaves out keeps the shared value, a nested mapping
+// changes only the keys it names, and a list replaces the shared list.
+func Load(file string) (*Settings, error) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return nil, fmt.Errorf("triage: read config: %w", err)
 	}
-	c := &Config{}
-	if err := yaml.Unmarshal(data, c); err != nil {
+	var top struct {
+		PollCron  string      `yaml:"poll_cron"`
+		StatePath string      `yaml:"state_path"`
+		Repo      string      `yaml:"repo"`
+		Repos     []yaml.Node `yaml:"repos"`
+	}
+	if err := yaml.Unmarshal(data, &top); err != nil {
 		return nil, fmt.Errorf("triage: parse %s: %w", file, err)
 	}
+	fail := func(format string, args ...any) (*Settings, error) {
+		return nil, fmt.Errorf("triage: %s: %s", file, fmt.Sprintf(format, args...))
+	}
+
+	type entry struct {
+		repo string
+		node *yaml.Node // the entry's own settings, or nil
+	}
+	entries := []entry{{repo: top.Repo}}
+	if len(top.Repos) > 0 {
+		if top.Repo != "" {
+			return fail("set repo or repos, not both")
+		}
+		entries = nil
+		for i := range top.Repos {
+			n := &top.Repos[i]
+			switch n.Kind {
+			case yaml.ScalarNode:
+				entries = append(entries, entry{repo: n.Value})
+			case yaml.MappingNode:
+				e := entry{node: n}
+				for k := 0; k+1 < len(n.Content); k += 2 {
+					switch key := n.Content[k].Value; key {
+					case "repo":
+						e.repo = n.Content[k+1].Value
+					case "poll_cron", "state_path":
+						return fail("repos[%d]: %s is shared by every repository; set it at the top level", i, key)
+					}
+				}
+				entries = append(entries, e)
+			default:
+				return fail("repos[%d] must be owner/name or a mapping with repo", i)
+			}
+		}
+	}
+	// GITHUB_REPO picks the repositories to watch. One that has an entry
+	// under repos keeps that entry's settings.
 	if v := os.Getenv("GITHUB_REPO"); v != "" {
-		c.Repo = v
+		var picked []entry
+		for _, name := range strings.Split(v, ",") {
+			if name = strings.TrimSpace(name); name == "" {
+				continue
+			}
+			e := entry{repo: name}
+			for _, have := range entries {
+				if strings.EqualFold(have.repo, name) {
+					e = have
+				}
+			}
+			picked = append(picked, e)
+		}
+		entries = picked
 	}
-	if v := os.Getenv("TRIAGE_DB"); v != "" {
-		c.StatePath = v
-	}
+	var dryRun *bool
 	if v := os.Getenv("TRIAGE_DRY_RUN"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return nil, fmt.Errorf("triage: TRIAGE_DRY_RUN: %w", err)
 		}
-		c.DryRun = b
+		dryRun = &b
 	}
-	if err := c.validate(); err != nil {
-		return nil, fmt.Errorf("triage: %s: %w", file, err)
+
+	s := &Settings{PollCron: top.PollCron, StatePath: top.StatePath}
+	if s.PollCron == "" {
+		s.PollCron = DefaultPollCron
 	}
-	return c, nil
+	if v := os.Getenv("TRIAGE_DB"); v != "" {
+		s.StatePath = v
+	}
+	if s.StatePath == "" {
+		s.StatePath = ".bonnie/triage.db"
+	}
+	for _, e := range entries {
+		c := &Config{}
+		if err := yaml.Unmarshal(data, c); err != nil {
+			return nil, fmt.Errorf("triage: parse %s: %w", file, err)
+		}
+		if e.node != nil {
+			if err := e.node.Decode(c); err != nil {
+				return fail("repos: %s: %v", e.repo, err)
+			}
+		}
+		c.Repo = e.repo
+		if dryRun != nil {
+			c.DryRun = *dryRun
+		}
+		if err := c.validate(); err != nil {
+			// Name the repository when there are several and the name is sound.
+			if len(entries) > 1 && c.owner != "" {
+				return fail("%s: %v", c.Repo, err)
+			}
+			return fail("%v", err)
+		}
+		if _, dup := s.Repo(c.Repo); dup {
+			return fail("repo %q is listed twice", c.Repo)
+		}
+		s.Repos = append(s.Repos, c)
+	}
+	return s, nil
 }
 
 func (c *Config) validate() error {
 	owner, name, ok := strings.Cut(c.Repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") || c.Repo == "owner/name" {
-		return fmt.Errorf("repo must be owner/name, got %q (set it in the file or GITHUB_REPO)", c.Repo)
+		return fmt.Errorf("repo must be owner/name, got %q (set repo or repos in the file, or GITHUB_REPO)", c.Repo)
 	}
 	c.owner, c.name = owner, name
-	if c.PollCron == "" {
-		c.PollCron = DefaultPollCron
-	}
 	if c.MaxPRsPerPoll <= 0 {
 		c.MaxPRsPerPoll = 10
-	}
-	if c.StatePath == "" {
-		c.StatePath = ".bonnie/triage.db"
 	}
 	if c.CI.MaxDiffBytes <= 0 {
 		c.CI.MaxDiffBytes = 24000

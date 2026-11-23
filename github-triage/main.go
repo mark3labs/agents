@@ -22,21 +22,22 @@ func main() {
 	// The cron comes from triage.yaml. A config that does not load yet still
 	// lets the binary start and print help; the first poll reports the error.
 	cron := triage.DefaultPollCron
-	if c, err := triage.Get(); err == nil {
-		cron = c.PollCron
+	if s, err := triage.Get(); err == nil {
+		cron = s.PollCron
 	}
 
 	bonnie.New(
 		bonnie.WithModel("openrouter/deepseek/deepseek-v4.1-flash-1017"),
 		bonnie.WithDecisionModel("openrouter/typesafe/jev-1.14"),
 
-		// Polling, not the GitHub channel: Prepare diffs the open PRs against
-		// the state store and starts one background run per changed PR.
+		// Polling, not the GitHub channel: Prepare diffs the open PRs of every
+		// repository in triage.yaml against the state store and starts one
+		// background run per changed PR.
 		// Bump Revision when the policy or instructions change meaningfully.
 		bonnie.WithSchedule(schedule.Definition{
 			Name:     triage.ScheduleName,
 			Cron:     cron,
-			Revision: "1",
+			Revision: "2",
 			Prepare:  triage.Prepare,
 			CatchUp:  "latest",
 			Overlap:  "skip",

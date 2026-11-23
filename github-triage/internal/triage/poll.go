@@ -2,7 +2,9 @@ package triage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -14,20 +16,53 @@ import (
 // ScheduleName is the poll schedule's name.
 const ScheduleName = "poll-prs"
 
-// Prepare is the poll schedule's Prepare callback. It reads the open PRs,
-// compares each with the store, and dispatches one triage run per PR whose
-// fingerprint changed since its last finished triage, or whose nudge is due.
-// It only reads GitHub and writes the store, so a repeated call is safe.
+// Prepare is the poll schedule's Prepare callback. For each watched
+// repository it reads the open PRs, compares each with the store, and
+// dispatches one triage run per PR whose fingerprint changed since its last
+// finished triage, or whose nudge is due. It only reads GitHub and writes
+// the store, so a repeated call is safe.
+//
+// A repository that cannot be polled does not hold up the others: its error
+// is logged and the rest are dispatched. The poll fails only when it has
+// nothing to dispatch, so the error shows in the schedule's history.
+func Prepare(ctx context.Context, fire schedule.Fire) ([]schedule.Dispatch, error) {
+	s, err := Get()
+	if err != nil {
+		return nil, err
+	}
+	st, err := OpenStore(s)
+	if err != nil {
+		return nil, err
+	}
+	var out []schedule.Dispatch
+	var failed []error
+	for _, c := range s.Repos {
+		ds, err := prepareRepo(ctx, c, st)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			failed = append(failed, fmt.Errorf("%s: %w", c.Repo, err))
+			continue
+		}
+		out = append(out, ds...)
+	}
+	if len(out) == 0 {
+		return nil, errors.Join(failed...)
+	}
+	for _, err := range failed {
+		log.Printf("triage: poll: %v", err)
+	}
+	return out, nil
+}
+
+// prepareRepo is one repository's part of a poll.
 //
 // Comments and reviews are re-read only for PRs whose updated_at moved. CI
 // results and merge conflicts do not move updated_at, so they are read for
 // every open PR on every poll: about three API calls per open PR.
-func Prepare(ctx context.Context, fire schedule.Fire) ([]schedule.Dispatch, error) {
-	c, g, err := Client()
-	if err != nil {
-		return nil, err
-	}
-	st, err := OpenStore(c)
+func prepareRepo(ctx context.Context, c *Config, st *Store) ([]schedule.Dispatch, error) {
+	g, err := ClientFor(c)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +139,8 @@ func Prepare(ctx context.Context, fire schedule.Fire) ([]schedule.Dispatch, erro
 	out := make([]schedule.Dispatch, 0, len(work))
 	for _, w := range work {
 		out = append(out, schedule.Dispatch{
-			Key: fmt.Sprintf("pr-%d", w.pr.Number),
+			// PR numbers repeat across repositories; the key must not.
+			Key: fmt.Sprintf("%s#%d", c.Repo, w.pr.Number),
 			Input: runtime.Input{
 				Title:   fmt.Sprintf("Triage %s#%d: %s", c.Repo, w.pr.Number, truncate(w.pr.Title, 80)),
 				Text:    fmt.Sprintf("Triage pull request #%d in %s.", w.pr.Number, c.Repo),

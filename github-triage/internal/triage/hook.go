@@ -17,11 +17,11 @@ func CompletionPolicy() bonnie.CompletionPolicy {
 		MaxContinuations: 3,
 		NewHook: func(_ context.Context, scope bonnie.RunScope) (bonnie.CompletionHook, error) {
 			return func(ctx context.Context, _ bonnie.CompletionCandidate) (bonnie.CompletionFeedback, error) {
-				c, err := Get()
+				s, err := Get()
 				if err != nil {
 					return bonnie.CompletionFeedback{}, nil
 				}
-				st, err := OpenStore(c)
+				st, err := OpenStore(s)
 				if err != nil {
 					return bonnie.CompletionFeedback{}, err
 				}
@@ -44,8 +44,8 @@ func CompletionPolicy() bonnie.CompletionPolicy {
 					return bonnie.CompletionFeedback{}, nil
 				}
 				return bonnie.CompletionFeedback{ContinueWith: fmt.Sprintf(
-					"The triage of PR #%d is not finished. Still required: %s. Call the matching tools, then finish_triage.",
-					p.Number, strings.Join(missing, ", "))}, nil
+					"The triage of PR #%d in %s is not finished. Still required: %s. Call the matching tools, then finish_triage.",
+					p.Number, p.Repo, strings.Join(missing, ", "))}, nil
 			}, nil
 		},
 	}
