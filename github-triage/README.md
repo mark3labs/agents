@@ -52,8 +52,9 @@ and journalled:
 | Could running this in CI be harmful? Is it obfuscated? | Approve CI only if both are below 0.10 |
 | Does this PR make the same change as earlier PR #N? | "status: duplicate" at P ≥ 0.80 |
 
-Merge conflicts and CI results come straight from GitHub, with no model
-involved.
+All of a PR's questions go to the decision model in a single call, so
+each triaged PR costs one decision request. Merge conflicts and CI results
+come straight from GitHub, with no model involved.
 
 **State.** A small SQLite file (`.bonnie/triage.db`) remembers what each PR
 looked like when it was last triaged: its commit, its comments and reviews, its
@@ -61,6 +62,17 @@ CI result and whether it merges cleanly. The bot's own labels and comments don't
 count as changes, so it never re-triages itself.
 
 ## Quick start
+
+You need Go and the [BONNIE CLI](https://go-bonnie.dev/installation), a GitHub
+token for the repository (see [Token](#token)), and an API key for the
+provider that serves your models. The defaults are on
+[OpenRouter](https://openrouter.ai); any provider BONNIE supports works (see
+[Configuration](#configuration)).
+
+```sh
+git clone https://github.com/mark3labs/agents.git
+cd agents/github-triage
+```
 
 1. **Set the repo** in `triage.yaml`:
 
@@ -70,11 +82,14 @@ count as changes, so it never re-triages itself.
 
    For more than one, see [Several repositories](#several-repositories).
 
-2. **Set credentials** in the environment or `.env`:
+2. **Set credentials:** copy `.env.example` to `.env`, then fill in
+   `GITHUB_TOKEN` and your model provider's key. It also lists the optional
+   overrides.
 
    ```sh
-   GITHUB_TOKEN=...        # see "Token" below
-   OPENROUTER_API_KEY=...  # chat model and decision model
+   cp .env.example .env
+   # GITHUB_TOKEN=...        see "Token" below
+   # OPENROUTER_API_KEY=...  or your provider's key, for the models in triage.yaml
    ```
 
 3. **Build and run:**
@@ -84,18 +99,15 @@ count as changes, so it never re-triages itself.
    ./github-triage
    ```
 
-4. **Poll now** instead of waiting for the schedule (run on the same machine):
-
-   ```sh
-   ./github-triage schedules trigger poll-prs
-   ```
-
-5. **Check what it did:**
+4. **Check what it did** after the first poll:
 
    ```sh
    ./github-triage runs                       # one run per triaged PR
-   ./github-triage schedules history poll-prs
+   ./github-triage runs show <run-id>         # what one run did, step by step
    ```
+
+   `runs` reads the journal directly, so it works whether or not the agent is
+   running.
 
 It starts in **dry-run mode**: it works out everything but writes nothing to
 GitHub. Check a few results, then set `dry_run: false` (or
@@ -125,6 +137,8 @@ commented. The ones you're most likely to change:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `model` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | Chat model that carries out the plan and writes comments |
+| `decision_model` | `openrouter/typesafe/jev-1.14` | Decision model for the typed questions |
 | `poll_cron` | `*/10 * * * *` | How often to poll (UTC) |
 | `dry_run` | `true` | Write nothing to GitHub |
 | `linked_issue.enabled` | `true` | Close PRs without a linked issue |
@@ -158,8 +172,8 @@ An entry is a name, or a mapping with `repo:` and the settings that differ for
 that repository. The rest of `triage.yaml` is shared: it applies to each
 repository unless its entry says otherwise.
 
-- Any setting can go in an entry except `poll_cron` and `state_path`, which
-  belong to the whole agent.
+- Any setting can go in an entry except `model`, `decision_model`,
+  `poll_cron` and `state_path`, which belong to the whole agent.
 - In a section such as `ci:` or `promotional:`, an entry changes only the keys
   it names.
 - A list, such as `labels:` or `exempt_labels:`, replaces the shared list
@@ -176,15 +190,22 @@ and a poll with nothing else to start fails with it, so it shows in
 replaces the list in the file. A repository it names that has an entry under
 `repos` keeps that entry's settings.
 
+**Models.** `model` and `decision_model` are `provider/model` strings, and
+each needs its provider's key in the environment. They don't have to share a
+provider, but the decision model must come from one that serves decision
+models: OpenRouter, Vercel's AI Gateway, Cloudflare Workers AI, or a local
+Ollama. So you can move the chat model to, say, Anthropic and keep
+`decision_model` on OpenRouter. `kit update-models` refreshes the list of
+decision models BONNIE knows about.
+
 ### Default labels
 
-The defaults use the naming scheme of
-[mark3labs/mcp-go](https://github.com/mark3labs/mcp-go/labels) (`type: …`,
-`area: …`, `status: …`), with the same colors and descriptions. Labels that
-already exist in a repo are used as they are. Missing ones (on mcp-go, the four
-`triage: …` labels) are created on the first run that isn't a dry run. The
-`area: …` labels are specific to mcp-go: replace them with your project's areas,
-or remove them.
+The defaults use a `type: …`, `area: …`, `status: …`, `triage: …` naming
+scheme. Labels that already exist in the repo are used as they are; missing
+ones are created on the first run that isn't a dry run. There are no area
+labels by default: add your project's areas in the `area` group, with a
+description that says which code each covers, since that's what the agent
+goes by.
 
 ### Renaming labels
 
@@ -263,12 +284,83 @@ only when:
 
 Anything else gets "triage: ci needs review" for a human.
 
+## HTTP API
+
+The agent serves no HTTP API by default: it only polls GitHub, so nothing
+needs to reach it, and no port is opened. The schedule clock still runs, and
+`runs` still works, because it reads the journal directly.
+
+`bonnie dev`, `chat` and `schedules` (including triggering a poll by hand) need
+the API. For local work, turn it on with `TRIAGE_HTTP_API=true`:
+
+```sh
+TRIAGE_HTTP_API=true ./github-triage --addr 127.0.0.1:8080
+./github-triage schedules trigger poll-prs   # poll now; loopback callers only
+./github-triage schedules history poll-prs
+```
+
+## Run it as a service
+
+[`deploy/github-triage.service`](deploy/github-triage.service) is a sample
+systemd unit. It runs the agent as its own user, restarts it on failure, and
+stops it cleanly: on SIGTERM BONNIE drains the runs in progress, and anything
+cut short resumes from the journal on the next start.
+
+1. **Install the agent** in its own directory, owned by a dedicated user:
+
+   ```sh
+   sudo useradd --system --home /opt/github-triage --shell /usr/sbin/nologin triage
+   sudo mkdir -p /opt/github-triage
+   sudo cp github-triage triage.yaml .env /opt/github-triage/
+   sudo chown -R triage:triage /opt/github-triage
+   sudo chmod 600 /opt/github-triage/.env
+   ```
+
+2. **Install and start the unit:**
+
+   ```sh
+   sudo cp deploy/github-triage.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now github-triage
+   ```
+
+3. **Check on it:**
+
+   ```sh
+   systemctl status github-triage
+   journalctl -u github-triage -f                       # agent log
+   sudo -u triage /opt/github-triage/github-triage runs # triage runs
+   ```
+
+   Run `runs` from inside `/opt/github-triage`, or pass `--journal
+   /opt/github-triage/.bonnie`, so it finds the journal.
+
+**Updating:** copy the new binary over the old one, then
+`sudo systemctl restart github-triage`. Bump `Revision` in `main.go` first if
+the rules changed (see Development).
+
+**A different directory or user:** change `User`, `Group`, `WorkingDirectory`,
+`ExecStart` and `ReadWritePaths` in the unit. If the directory is under
+`/home`, also change `ProtectHome=yes` to `ProtectHome=read-only`, or the
+service can't see its own files.
+
+**Without root:** run it as a user service instead. Copy the unit to
+`~/.config/systemd/user/`, delete the `User=` and `Group=` lines, set the
+paths to your directory, change `WantedBy=` to `default.target`, then:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now github-triage
+sudo loginctl enable-linger "$USER"   # keep it running after you log out
+```
+
 ## Project layout
 
 ```
 main.go               schedule, models, completion check
 instructions.md       the agent's system prompt
 triage.yaml           configuration and label set
+deploy/               sample systemd unit
 internal/triage/      the rules, GitHub client, state store
 tools/<name>/         the seven tools the agent calls (thin wrappers)
 ```
@@ -277,9 +369,12 @@ tools/<name>/         the seven tools the agent calls (thin wrappers)
 
 ```sh
 go test ./...                    # rule tests, using a fake decision model
-bonnie dev                       # hot-reload with a terminal UI
-bonnie dev --schedule-clock      # same, with polling switched on
+TRIAGE_HTTP_API=true bonnie dev                   # hot-reload with a terminal UI
+TRIAGE_HTTP_API=true bonnie dev --schedule-clock  # same, with polling on
 ```
+
+`bonnie dev` talks to the agent over its HTTP API, so it needs
+`TRIAGE_HTTP_API=true`.
 
 When you change the rules or the instructions in a meaningful way, bump
 `Revision` in `main.go`. BONNIE then won't finish an old poll under the new
@@ -296,6 +391,8 @@ rules.
   every poll reads them for every open PR: about three API calls per open PR.
   With 100 open PRs and a 10-minute poll, that's roughly 1,800 of the token's
   5,000 calls per hour. Open PRs in every watched repository count together.
+- With the API off (the default) there's no way to trigger a poll by hand;
+  the next one runs on the cron. See [HTTP API](#http-api).
 - Questions to a human are switched off. These are background runs, and a run
   waiting on an answer would block every later poll.
 - Comments and closes are safe to retry: before posting, it checks for its own

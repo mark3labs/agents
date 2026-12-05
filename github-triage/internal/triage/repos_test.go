@@ -76,7 +76,7 @@ func TestReposLayerOverSharedSettings(t *testing.T) {
 	}
 
 	// The plain entry is the shared settings.
-	if !w.DryRun || w.MaxPRsPerPoll != 10 || !w.CI.AutoApprove || len(w.Labels) != 15 ||
+	if !w.DryRun || w.MaxPRsPerPoll != 10 || !w.CI.AutoApprove || len(w.Labels) != 13 ||
 		!slices.Equal(w.ExemptLabels, []string{"triage: keep open"}) {
 		t.Fatalf("widgets should match the shared settings: dry_run=%v max=%d ci=%+v labels=%d exempt=%v",
 			w.DryRun, w.MaxPRsPerPoll, w.CI, len(w.Labels), w.ExemptLabels)
@@ -147,7 +147,7 @@ func TestEnvironmentPicksRepos(t *testing.T) {
 	}
 	g, _ := s.Repo("acme/gadgets")
 	o, _ := s.Repo("acme/other")
-	if g.MaxPRsPerPoll != 3 || len(g.Labels) != 8 || o.MaxPRsPerPoll != 10 || len(o.Labels) != 15 {
+	if g.MaxPRsPerPoll != 3 || len(g.Labels) != 8 || o.MaxPRsPerPoll != 10 || len(o.Labels) != 13 {
 		t.Fatalf("picked repos have the wrong settings: gadgets max=%d labels=%d, other max=%d labels=%d",
 			g.MaxPRsPerPoll, len(g.Labels), o.MaxPRsPerPoll, len(o.Labels))
 	}
@@ -415,5 +415,44 @@ func TestDocumentedReposExampleLoads(t *testing.T) {
 	second := s.Repos[1]
 	if second.DryRun || second.LinkedIssue.Enabled || !second.LinkedIssue.AcceptMentions || !slices.Equal(second.Maintainers, []string{"alice"}) {
 		t.Fatalf("example overrides not applied: dry_run=%v linked_issue=%+v maintainers=%v", second.DryRun, second.LinkedIssue, second.Maintainers)
+	}
+}
+
+// The models belong to the whole agent: read from the top level, defaulted
+// when absent, and refused inside a repos entry.
+func TestLoadModels(t *testing.T) {
+	s, err := loadWith(t, "repos: [acme/widgets, acme/gadgets]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Model != DefaultModel || s.DecisionModel != DefaultDecisionModel {
+		t.Fatalf("shipped models: %q %q", s.Model, s.DecisionModel)
+	}
+	if _, err := loadWith(t, "repos:\n  - repo: acme/widgets\n    decision_model: p/decide"); err == nil || !strings.Contains(err.Error(), "decision_model is shared") {
+		t.Fatalf("decision_model in an entry: %v", err)
+	}
+
+	// A file that names no models gets the defaults.
+	data, err := os.ReadFile("../../triage.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "model:") && !strings.HasPrefix(line, "decision_model:") {
+			kept = append(kept, line)
+		}
+	}
+	f := filepath.Join(t.TempDir(), "triage.yaml")
+	body := strings.Replace(strings.Join(kept, "\n"), "\nrepo: owner/name\n", "\nrepo: acme/widgets\nmodel: p/chat\n", 1)
+	if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Load(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Model != "p/chat" || s.DecisionModel != DefaultDecisionModel {
+		t.Fatalf("configured and defaulted models: %q %q", s.Model, s.DecisionModel)
 	}
 }

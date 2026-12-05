@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/mark3labs/bonnie/runtime"
@@ -89,7 +88,7 @@ func prepareRepo(ctx context.Context, c *Config, st *Store) ([]schedule.Dispatch
 		}
 		updated := pr.UpdatedAt.UTC().Format(time.RFC3339)
 		fp := row.Fingerprint
-		if updated != row.UpdatedAt || !strings.HasPrefix(fp, FingerprintVersion+":") {
+		if updated != row.UpdatedAt || fp == "" {
 			// Something changed on GitHub; recompute the fingerprint, which
 			// ignores the bot's own writes.
 			if fp, err = lightFingerprint(ctx, c, g, self, &pr); err != nil {

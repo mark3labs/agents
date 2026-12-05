@@ -46,7 +46,11 @@ type Label struct {
 type Settings struct {
 	PollCron  string
 	StatePath string
-	Repos     []*Config
+	// Model is the chat model that carries out the plan and writes comments;
+	// DecisionModel answers the typed questions. Both are "provider/model".
+	Model         string
+	DecisionModel string
+	Repos         []*Config
 }
 
 // Repo returns the config of a watched repository.
@@ -121,6 +125,12 @@ type Config struct {
 // binary can still print help; the first poll then reports the real error.
 const DefaultPollCron = "*/10 * * * *"
 
+// Default models, used when triage.yaml names none or cannot be read.
+const (
+	DefaultModel         = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+	DefaultDecisionModel = "openrouter/typesafe/jev-1.14"
+)
+
 var (
 	loadOnce sync.Once
 	loaded   *Settings
@@ -154,10 +164,12 @@ func Load(file string) (*Settings, error) {
 		return nil, fmt.Errorf("triage: read config: %w", err)
 	}
 	var top struct {
-		PollCron  string      `yaml:"poll_cron"`
-		StatePath string      `yaml:"state_path"`
-		Repo      string      `yaml:"repo"`
-		Repos     []yaml.Node `yaml:"repos"`
+		PollCron      string      `yaml:"poll_cron"`
+		StatePath     string      `yaml:"state_path"`
+		Model         string      `yaml:"model"`
+		DecisionModel string      `yaml:"decision_model"`
+		Repo          string      `yaml:"repo"`
+		Repos         []yaml.Node `yaml:"repos"`
 	}
 	if err := yaml.Unmarshal(data, &top); err != nil {
 		return nil, fmt.Errorf("triage: parse %s: %w", file, err)
@@ -187,7 +199,7 @@ func Load(file string) (*Settings, error) {
 					switch key := n.Content[k].Value; key {
 					case "repo":
 						e.repo = n.Content[k+1].Value
-					case "poll_cron", "state_path":
+					case "poll_cron", "state_path", "model", "decision_model":
 						return fail("repos[%d]: %s is shared by every repository; set it at the top level", i, key)
 					}
 				}
@@ -224,9 +236,15 @@ func Load(file string) (*Settings, error) {
 		dryRun = &b
 	}
 
-	s := &Settings{PollCron: top.PollCron, StatePath: top.StatePath}
+	s := &Settings{PollCron: top.PollCron, StatePath: top.StatePath, Model: top.Model, DecisionModel: top.DecisionModel}
 	if s.PollCron == "" {
 		s.PollCron = DefaultPollCron
+	}
+	if s.Model == "" {
+		s.Model = DefaultModel
+	}
+	if s.DecisionModel == "" {
+		s.DecisionModel = DefaultDecisionModel
 	}
 	if v := os.Getenv("TRIAGE_DB"); v != "" {
 		s.StatePath = v
