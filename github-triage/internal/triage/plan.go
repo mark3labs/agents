@@ -321,10 +321,11 @@ func mentionedIssues(ctx context.Context, c *Config, s *Snapshot) ([]string, err
 // awaiting sets the PR's status. It waits on its author when it has merge
 // conflicts, failing CI, changes requested, or a maintainer or review-bot
 // request the author has not answered. Otherwise it waits on the
-// maintainers: "awaiting review" when the author has answered since the
-// last maintainer message or CI is not green yet, and "ready for review"
-// (if that role is configured) when CI is green, it merges cleanly and
-// nothing is open. It also decides whether a nudge is due.
+// maintainers: "awaiting review" when CI is not green yet or the author has
+// asked a question no maintainer has answered, and "ready for review" (if
+// that role is configured) when CI is green, it merges cleanly and nothing
+// is open. An author's reply that only reports what changed leaves the PR
+// ready for review. It also decides whether a nudge is due.
 func awaiting(ctx context.Context, c *Config, s *Snapshot, decide DecideFunc, keyPrefix string, p *Plan) error {
 	pr := s.PR
 	if pr.Draft {
@@ -471,20 +472,70 @@ func awaiting(ctx context.Context, c *Config, s *Snapshot, decide DecideFunc, ke
 	}
 
 	if !waiting {
-		ready := c.RoleLabel(RoleReadyForReview) != ""
-		switch {
-		case !lastMaint.IsZero() && since.After(lastMaint):
-			p.Status = RoleAwaitingReview
+		replied := !lastMaint.IsZero() && since.After(lastMaint)
+		if replied {
 			p.Reasons = append(p.Reasons, "The author responded after the last maintainer message.")
-		case ready && s.Merge.Green():
-			p.Status = RoleReadyForReview
-			p.Reasons = append(p.Reasons, "CI is green, it merges cleanly and nothing is open.")
-		default:
-			p.Status = RoleAwaitingReview
-			if ready {
-				p.Reasons = append(p.Reasons, fmt.Sprintf("Not ready for review yet: CI is %s.", s.Merge.CI))
+		}
+		p.Status = RoleAwaitingReview
+		if c.RoleLabel(RoleReadyForReview) == "" {
+			return nil
+		}
+		if !s.Merge.Green() {
+			p.Reasons = append(p.Reasons, fmt.Sprintf("Not ready for review yet: CI is %s.", s.Merge.CI))
+			return nil
+		}
+		// What the author has said since a maintainer last spoke. A report
+		// of what changed leaves the PR ready for review; a question keeps
+		// it waiting for a maintainer's reply.
+		var asks []string
+		say := func(t time.Time, kind, body string) {
+			if t.After(lastMaint) && strings.TrimSpace(body) != "" {
+				asks = append(asks, fmt.Sprintf("[%s] %s (%s):\n%s", t.Format(time.RFC3339), author, kind, truncate(body, 2000)))
 			}
 		}
+		for _, cm := range s.IssueComments {
+			if cm.User.Login == author && !IsOwn(s.Self, cm) {
+				say(cm.CreatedAt, "comment", cm.Body)
+			}
+		}
+		for _, cm := range s.ReviewComments {
+			if cm.User.Login == author {
+				say(cm.CreatedAt, "review thread reply", cm.Body)
+			}
+		}
+		for _, r := range s.Reviews {
+			if r.User.Login == author {
+				say(r.SubmittedAt, "review", r.Body)
+			}
+		}
+		if len(asks) > 0 {
+			state := fmt.Sprintf("Pull request #%d by %s: %s\n\nThe author's messages that no maintainer has replied to:\n\n%s",
+				pr.Number, author, pr.Title, strings.Join(asks, "\n\n"))
+			res, err := decide(ctx, bonnie.DecisionRequest{
+				State: kit.DecisionState{Text: truncate(state, 24000)},
+				Questions: []kit.DecisionQuestion{kit.BooleanQuestion("awaiting_maintainer",
+					"Do these messages ask the maintainers a question, or ask them for a decision or guidance, so that "+
+						"the author needs a reply before the pull request can move forward? A statement of what was "+
+						"changed or fixed, an answer to an earlier question, thanks, or a request to review or take "+
+						"another look are not.")},
+				Key: key(keyPrefix, "awaiting-maintainer"),
+			})
+			if err != nil {
+				return fmt.Errorf("triage: awaiting-maintainer decision: %w", err)
+			}
+			a, err := res.Boolean("awaiting_maintainer")
+			if err != nil {
+				return fmt.Errorf("triage: awaiting-maintainer decision: %w", err)
+			}
+			p.Probabilities["awaiting_maintainer"] = round(a.Probability)
+			p.Reasons = append(p.Reasons, fmt.Sprintf("P(author awaits a maintainer reply)=%.2f over %d author message(s).",
+				a.Probability, len(asks)))
+			if a.Probability >= c.AwaitingReview.Threshold {
+				return nil
+			}
+		}
+		p.Status = RoleReadyForReview
+		p.Reasons = append(p.Reasons, "CI is green, it merges cleanly and nothing is open.")
 		return nil
 	}
 	p.Status = RoleAwaitingAuthor

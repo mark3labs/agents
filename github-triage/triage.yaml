@@ -77,6 +77,14 @@ awaiting_author:
   # Post one nudge after this many days of waiting. 0 disables nudges.
   nudge_after_days: 7
 
+awaiting_review:
+  # When the author has commented since a maintainer last spoke and
+  # everything else is clear: P(the author asks the maintainers something
+  # and needs a reply) at or above this labels "status: need maintainer
+  # response". Below it, the comment is taken as a report of what changed
+  # and the PR is ready for review.
+  threshold: 0.60
+
 ci:
   # Approve fork workflow runs that wait for maintainer approval when the
   # decision model judges the change safe.
@@ -132,8 +140,8 @@ duplicates:
 # Status, set on every open non-draft PR:
 #   awaiting-author   merge conflicts, failing CI, changes requested, or a
 #                     maintainer or review-bot request still unanswered
-#   awaiting-review   the author answered since the last maintainer
-#                     message, or CI is not green yet
+#   awaiting-review   CI is not green yet, or the author has asked the
+#                     maintainers a question nobody has answered
 #   ready-for-review  everything above is clear
 #
 # Quote a name that contains ": ", for example

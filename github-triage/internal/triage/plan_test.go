@@ -346,18 +346,48 @@ func TestStatusFromCIAndConflicts(t *testing.T) {
 	}
 }
 
-func TestAuthorRepliedWaitsOnMaintainer(t *testing.T) {
+func TestAuthorReplyStatus(t *testing.T) {
 	c := testConfig(t)
 	asked := time.Now().Add(-48 * time.Hour)
-	p, _ := Analyze(context.Background(), c, snapshot(func(s *Snapshot) {
+	replied := func(s *Snapshot) {
 		green(s)
 		s.IssueComments = []Comment{
-			{ID: 1, User: User{Login: "maint"}, AuthorAssociation: "MEMBER", Body: "Why this approach?", CreatedAt: asked},
-			{ID: 2, User: User{Login: "alice"}, Body: "Because of X.", CreatedAt: asked.Add(time.Hour)},
+			{ID: 1, User: User{Login: "maint"}, AuthorAssociation: "MEMBER", Body: "Please add a test.", CreatedAt: asked},
+			{ID: 2, User: User{Login: "alice"}, Body: "Added in abc123.", CreatedAt: asked.Add(time.Hour)},
 		}
-	}), (&fakeDecide{typ: "type: bug"}).decide, "k")
-	if p.Status != RoleAwaitingReview {
-		t.Fatalf("status %q, want awaiting-review after the author answered", p.Status)
+	}
+	for _, tc := range []struct {
+		name   string
+		p      float64
+		mut    func(s *Snapshot)
+		status string
+		asked  bool
+	}{
+		{"statement", 0.1, replied, RoleReadyForReview, true},
+		{"question", 0.9, replied, RoleAwaitingReview, true},
+		// Not green: awaiting-review either way, so the model is not asked.
+		{"pending CI", 0.1, func(s *Snapshot) { replied(s); s.Merge = MergeState{CI: CIPending} }, RoleAwaitingReview, false},
+		// A maintainer spoke last (and is not waiting on the author): the
+		// author's older comment is not an open question.
+		{"maintainer spoke last", 0.9, func(s *Snapshot) {
+			replied(s)
+			s.IssueComments = append(s.IssueComments, Comment{ID: 3, User: User{Login: "maint"}, AuthorAssociation: "MEMBER",
+				Body: "Thanks!", CreatedAt: asked.Add(2 * time.Hour)})
+		}, RoleReadyForReview, false},
+		// A question on a PR no maintainer has commented on yet.
+		{"unprompted question", 0.9, func(s *Snapshot) {
+			green(s)
+			s.IssueComments = []Comment{{ID: 1, User: User{Login: "alice"}, Body: "Should this be behind a flag?", CreatedAt: asked}}
+		}, RoleAwaitingReview, true},
+	} {
+		f := &fakeDecide{typ: "type: bug", p: map[string]float64{"awaiting_maintainer": tc.p}}
+		p, err := Analyze(context.Background(), c, snapshot(tc.mut), f.decide, "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Status != tc.status || slices.Contains(f.seen, "awaiting_maintainer") != tc.asked {
+			t.Errorf("%s: status %q, want %q; seen %v (reasons %v)", tc.name, p.Status, tc.status, f.seen, p.Reasons)
+		}
 	}
 }
 

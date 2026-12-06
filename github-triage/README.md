@@ -237,8 +237,8 @@ they're marked ready.
 | Status | When |
 | --- | --- |
 | awaiting-author | Merge conflicts, failing CI, "changes requested", or open messages that the decision model judges are waiting on the author |
-| awaiting-review | The author answered after the last maintainer message, or CI hasn't finished (or is waiting for approval) |
-| ready-for-review | CI green, merges cleanly, nothing open |
+| awaiting-review | CI hasn't finished (or is waiting for approval), or the author has asked the maintainers a question that nobody has answered (`awaiting_review.threshold`) |
+| ready-for-review | CI green, merges cleanly, nothing open. An author's reply that only says what changed counts as nothing open |
 
 "Open messages" are maintainer comments, reviews and review threads newer than
 the author's last commit or comment. They also include unresolved threads from

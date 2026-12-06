@@ -82,9 +82,11 @@ func Fetch(ctx context.Context, c *Config, g *GitHub, n int) (*Snapshot, error) 
 }
 
 // FingerprintVersion prefixes every fingerprint. Bump it when Fingerprint
-// changes what it covers: a poll then recomputes every stored fingerprint
-// instead of trusting one made by the old formula.
-const FingerprintVersion = "3"
+// changes what it covers, or when the policy changes the status it gives
+// to unchanged activity: a poll then recomputes every stored fingerprint
+// instead of trusting one made by the old formula, and triages every open
+// PR again.
+const FingerprintVersion = "4"
 
 // IsOwn reports whether a comment is one the triage posted.
 func IsOwn(self string, cm Comment) bool {
