@@ -98,6 +98,9 @@ type Config struct {
 		Threshold      float64 `yaml:"threshold"`
 		NudgeAfterDays int     `yaml:"nudge_after_days"`
 	} `yaml:"awaiting_author"`
+	AwaitingReview struct {
+		Threshold float64 `yaml:"threshold"`
+	} `yaml:"awaiting_review"`
 	CI struct {
 		AutoApprove       bool     `yaml:"auto_approve"`
 		MaxRisk           float64  `yaml:"max_risk"`
@@ -302,7 +305,10 @@ func (c *Config) validate() error {
 	if c.Duplicates.Threshold == 0 {
 		c.Duplicates.Threshold = 0.8
 	}
-	for _, p := range []float64{c.Promotional.CloseThreshold, c.Promotional.LabelThreshold, c.AwaitingAuthor.Threshold, c.CI.MaxRisk, c.Duplicates.Threshold} {
+	if c.AwaitingReview.Threshold == 0 {
+		c.AwaitingReview.Threshold = 0.6
+	}
+	for _, p := range []float64{c.Promotional.CloseThreshold, c.Promotional.LabelThreshold, c.AwaitingAuthor.Threshold, c.AwaitingReview.Threshold, c.CI.MaxRisk, c.Duplicates.Threshold} {
 		if p < 0 || p > 1 {
 			return errors.New("thresholds must be between 0 and 1")
 		}

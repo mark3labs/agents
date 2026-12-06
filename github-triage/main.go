@@ -40,7 +40,7 @@ func main() {
 		bonnie.WithSchedule(schedule.Definition{
 			Name:     triage.ScheduleName,
 			Cron:     cron,
-			Revision: "2",
+			Revision: "3",
 			Prepare:  triage.Prepare,
 			CatchUp:  "latest",
 			Overlap:  "skip",
