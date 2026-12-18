@@ -1,61 +1,66 @@
-// Command serves the github-triage agent.
-//
-// This file is yours; BONNIE never rewrites it. The tree's data lives at its
-// default paths — instructions.md is the system prompt, context/ is the
-// agent's root for files — and the tools under tools/ are wired by codegen
-// into bonnie_gen.go. The triage policy itself lives in internal/triage and
-// is configured by triage.yaml.
+// Command github-triage schedules deterministic PR triage runs.
 package main
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
 	"os"
+	"sync"
 
 	"github-triage/internal/triage"
 
 	"github.com/mark3labs/bonnie"
+	"github.com/mark3labs/bonnie/runtime"
 	"github.com/mark3labs/bonnie/schedule"
 )
 
+var errNotLoopback = errors.New("schedule triggers are accepted from loopback only")
+
 func main() {
-	// The cron and models come from triage.yaml. A config that does not load
+	// The cron and decision model come from triage.yaml. A config that does not load
 	// yet still lets the binary start and print help; the first poll reports
-	// the error. Load, not Get: Get caches, and BONNIE has not read .env yet,
+	// the error. BONNIE has not read .env yet,
 	// so its overrides must apply on the later, cached read.
-	cron, model, decisionModel := triage.DefaultPollCron, triage.DefaultModel, triage.DefaultDecisionModel
-	if s, err := triage.Load(triage.ConfigPath()); err == nil {
-		cron, model, decisionModel = s.PollCron, s.Model, s.DecisionModel
+	cron, decisionModel := triage.DefaultPollCron, triage.DefaultDecisionModel
+
+	initial, err := triage.Load(triage.ConfigPath())
+	if err == nil {
+		cron, decisionModel = initial.PollCron, initial.DecisionModel
 	}
 
+	settings := sync.OnceValues(func() (*triage.Settings, error) { return triage.Load(triage.ConfigPath()) })
+
+	var poll schedule.Definition
+
+	poll.Name, poll.Cron, poll.Revision = triage.ScheduleName, cron, "4"
+	poll.CatchUp, poll.Overlap = "latest", "skip"
+	poll.Prepare = func(ctx context.Context, fire schedule.Fire) ([]schedule.Dispatch, error) {
+		s, err := settings()
+		if err != nil {
+			return nil, err
+		}
+
+		return s.Prepare(ctx, fire)
+	}
 	opts := []bonnie.Option{
-		bonnie.WithModel(model),
+		bonnie.WithAgentFactory(func(_ context.Context, session *runtime.Session) (runtime.Agent, error) {
+			s, err := settings()
+			if err != nil {
+				return nil, err
+			}
+
+			return s.NewWorker(session), nil
+		}),
+		bonnie.WithChatCommand(false),
 		bonnie.WithDecisionModel(decisionModel),
 
-		// Polling, not the GitHub channel: Prepare diffs the open PRs of every
-		// repository in triage.yaml against the state store and starts one
-		// background run per changed PR.
-		// Bump Revision when the policy or instructions change meaningfully.
-		bonnie.WithSchedule(schedule.Definition{
-			Name:     triage.ScheduleName,
-			Cron:     cron,
-			Revision: "3",
-			Prepare:  triage.Prepare,
-			CatchUp:  "latest",
-			Overlap:  "skip",
-		}),
-
-		// A run is done only when its plan is carried out and recorded.
-		bonnie.WithCompletionHook(triage.CompletionPolicy()),
-
-		// Background runs have nobody to answer a question, and a waiting run
-		// would block every later poll.
-		bonnie.WithoutHumanInput(),
+		bonnie.WithSchedule(poll),
 	}
 
 	if os.Getenv("TRIAGE_HTTP_API") == "true" {
-		// For local work: `bonnie dev`, `chat` and `schedules` need the API.
+		// For local work: `bonnie dev` and `schedules` need the API.
 		// `schedules trigger poll-prs` from this machine runs a poll now;
 		// remote callers are refused.
 		opts = append(opts, bonnie.WithScheduleTriggerAuthorizer(func(r *http.Request) error {
@@ -63,7 +68,8 @@ func main() {
 			if ip := net.ParseIP(host); err == nil && ip != nil && ip.IsLoopback() {
 				return nil
 			}
-			return errors.New("schedule triggers are accepted from loopback only")
+
+			return errNotLoopback
 		}))
 	} else {
 		// No HTTP API by default: the agent only polls GitHub, so nothing

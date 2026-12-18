@@ -9,16 +9,7 @@ package main
 import (
 	"embed"
 
-	tool0 "github-triage/tools/approve_ci"
-	tool1 "github-triage/tools/close_pr"
-	tool2 "github-triage/tools/finish_triage"
-	tool3 "github-triage/tools/flag_duplicate"
-	tool4 "github-triage/tools/inspect_pr"
-	tool5 "github-triage/tools/nudge_author"
-	tool6 "github-triage/tools/set_labels"
 	"github.com/mark3labs/bonnie"
-
-	"context"
 	kit "github.com/mark3labs/kit/pkg/kit"
 )
 
@@ -37,20 +28,6 @@ func init() {
 		Instructions: _instructions,
 		Skills:       _skills,
 		ContextFiles: _contextFiles,
-		ToolFactory:  _bonnieToolFactory,
 		Tools:        []kit.Tool{},
 	})
-}
-
-func _bonnieToolFactory(ctx context.Context, scope bonnie.ToolScope) ([]kit.Tool, error) {
-	tools := []kit.Tool{
-		tool0.Tool(scope),
-		tool1.Tool(scope),
-		tool2.Tool(scope),
-		tool3.Tool(scope),
-		tool4.Tool(scope),
-		tool5.Tool(scope),
-		tool6.Tool(scope),
-	}
-	return tools, nil
 }

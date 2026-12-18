@@ -42,43 +42,32 @@ func FetchMergeState(ctx context.Context, g *GitHub, pr *PR) (MergeState, error)
 	if err != nil {
 		return MergeState{}, err
 	}
+
 	m := summarizeChecks(runs, statuses)
 	m.Conflict = pr.Mergeable != nil && !*pr.Mergeable && pr.MergeableState == "dirty"
+
 	return m, nil
 }
 
 func summarizeChecks(runs []CheckRun, statuses []CommitStatus) MergeState {
-	m := MergeState{CI: CINone}
-	pending, passed := false, false
-	fail := func(name string, at time.Time) {
-		m.Failing = append(m.Failing, name)
-		if at.After(m.FailedAt) {
-			m.FailedAt = at
-		}
-	}
-	for _, r := range runs {
-		switch {
-		case r.Status != "completed":
-			pending = true
-		case r.Conclusion == "failure", r.Conclusion == "timed_out", r.Conclusion == "cancelled", r.Conclusion == "startup_failure":
-			fail(r.Name, r.CompletedAt)
-		case r.Conclusion == "action_required":
-			pending = true
-		default: // success, neutral, skipped, stale
-			passed = true
-		}
-	}
+	var m MergeState
+
+	m.CI = CINone
+	pending, passed := addRuns(&m, runs)
+
 	for _, s := range statuses {
 		switch s.State {
 		case "failure", "error":
-			fail(s.Context, s.UpdatedAt)
+			recordFailure(&m, s.Context, s.UpdatedAt)
 		case "pending":
 			pending = true
 		case "success":
 			passed = true
 		}
 	}
+
 	sort.Strings(m.Failing)
+
 	switch {
 	case len(m.Failing) > 0:
 		m.CI = CIFailure
@@ -87,5 +76,33 @@ func summarizeChecks(runs []CheckRun, statuses []CommitStatus) MergeState {
 	case passed:
 		m.CI = CISuccess
 	}
+
 	return m
+}
+
+func recordFailure(m *MergeState, name string, at time.Time) {
+	m.Failing = append(m.Failing, name)
+	if at.After(m.FailedAt) {
+		m.FailedAt = at
+	}
+}
+
+func addRuns(m *MergeState, runs []CheckRun) (bool, bool) {
+	var pending, passed bool
+
+	for _, r := range runs {
+		switch {
+		case r.Status != "completed":
+			pending = true
+		case r.Conclusion == "failure", r.Conclusion == "timed_out",
+			r.Conclusion == "cancelled", r.Conclusion == "startup_failure":
+			recordFailure(m, r.Name, r.CompletedAt)
+		case r.Conclusion == actionRequired:
+			pending = true
+		default: // success, neutral, skipped, stale
+			passed = true
+		}
+	}
+
+	return pending, passed
 }

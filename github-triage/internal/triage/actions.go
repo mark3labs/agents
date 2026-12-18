@@ -2,38 +2,18 @@ package triage
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/mark3labs/bonnie"
-	kit "github.com/mark3labs/kit/pkg/kit"
 )
 
-// The functions here back the agent's tools. Each one re-reads the run's
-// stored plan and refuses anything the plan does not allow, so the model
-// cannot close, approve or nudge on its own say-so. Every write is checked
-// against GitHub first, so a repeated call after a crash does not repeat it.
+var errActionRefused = errors.New("triage: action refused")
 
-// errResult is a tool error the model can read and act on.
-type errResult string
+var errLongConversation = errors.New("cannot verify comment marker on long conversation")
 
-func (e errResult) Error() string { return string(e) }
-
-// ToolResult turns a helper's outcome into a tool output.
-func ToolResult(text string, err error) (kit.ToolOutput, error) {
-	var er errResult
-	if errors.As(err, &er) {
-		return kit.ErrorResult(string(er)), nil
-	}
-	if err != nil {
-		return kit.ToolOutput{}, err
-	}
-	return kit.TextResult(text), nil
-}
+var errUnknownBot = errors.New("cannot identify bot")
 
 type runCtx struct {
 	c    *Config
@@ -42,37 +22,54 @@ type runCtx struct {
 	plan *Plan
 }
 
-// open loads the run's stored plan, with the config and client of the
-// repository the plan is for. The plan says which repository a run works
-// on, so the tools that carry it out take only a PR number.
-func open(ctx context.Context, runID string, pr int) (*runCtx, error) {
-	s, err := Get()
+func (s *Settings) open(ctx context.Context, runID string, pr int) (*runCtx, error) {
+	st, err := OpenStore(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	st, err := OpenStore(s)
-	if err != nil {
-		return nil, err
-	}
+
 	plan, err := st.Plan(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
-	if plan == nil {
-		return nil, errResult("call inspect_pr first; this run has no plan")
+
+	c, err := s.planConfig(plan, pr)
+	if err != nil {
+		return nil, err
 	}
-	if plan.Number != pr {
-		return nil, errResult(fmt.Sprintf("this run triages PR #%d in %s, not #%d", plan.Number, plan.Repo, pr))
-	}
-	c, ok := s.Repo(plan.Repo)
-	if !ok {
-		return nil, errResult(fmt.Sprintf("%s is no longer a watched repository; stop here", plan.Repo))
-	}
+
 	g, err := ClientFor(c)
 	if err != nil {
 		return nil, err
 	}
+
 	return &runCtx{c: c, g: g, st: st, plan: plan}, nil
+}
+
+func (s *Settings) planConfig(plan *Plan, pr int) (*Config, error) {
+	if plan == nil {
+		return nil, fmt.Errorf("%w: this run has no saved plan", errActionRefused)
+	}
+
+	if plan.Number != pr {
+		return nil, fmt.Errorf("%w: this run triages PR #%d in %s, not #%d", errActionRefused, plan.Number, plan.Repo, pr)
+	}
+
+	c, ok := s.Repo(plan.Repo)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s is no longer a watched repository", errActionRefused, plan.Repo)
+	}
+
+	if (plan.Policy != "" && plan.Policy != policyDigest(c)) ||
+		(plan.DecisionModel != "" && plan.DecisionModel != s.DecisionModel) {
+		return nil, fmt.Errorf("%w: policy changed since planning", errActionRefused)
+	}
+
+	if plan.DryRun != c.DryRun {
+		return nil, fmt.Errorf("%w: dry-run setting changed since planning", errActionRefused)
+	}
+
+	return c, nil
 }
 
 // watched picks the repository a run names. An empty name is the only
@@ -81,130 +78,110 @@ func (s *Settings) watched(repo string) (*Config, error) {
 	if repo == "" && len(s.Repos) == 1 {
 		return s.Repos[0], nil
 	}
+
 	if c, ok := s.Repo(repo); ok {
 		return c, nil
 	}
+
 	names := strings.Join(s.Names(), ", ")
 	if repo == "" {
-		return nil, errResult("repo is required; this agent watches " + names)
+		return nil, fmt.Errorf("%w: repo is required; this agent watches %s", errActionRefused, names)
 	}
-	return nil, errResult(fmt.Sprintf("%q is not a watched repository; this agent watches %s", repo, names))
+
+	return nil, fmt.Errorf("%w: %q is not a watched repository; this agent watches %s", errActionRefused, repo, names)
 }
 
-// Inspect fetches a PR, runs the policy and its decisions, stores the plan
-// for the run and returns it as JSON for the model. repo may be empty when
-// one repository is watched.
-func Inspect(ctx context.Context, scope bonnie.ToolScope, repo string, pr int) (string, error) {
-	s, err := Get()
+func plannedLabels(p *Plan) []string {
+	return append(append(slices.Clone(p.HostLabels), p.Type), p.Areas...)
+}
+
+func (rc *runCtx) currentPR(ctx context.Context) (*PR, error) {
+	p := rc.plan
+
+	cur, err := rc.g.GetPR(ctx, p.Number)
+	if err != nil {
+		return nil, err
+	}
+
+	if cur.Number != p.Number || cur.Head.SHA != p.HeadSHA || cur.State != prOpen {
+		return nil, fmt.Errorf("%w: PR #%d is no longer open at %s", errActionRefused, p.Number, p.HeadSHA)
+	}
+
+	return cur, nil
+}
+
+func (rc *runCtx) setLabels(ctx context.Context) (string, error) {
+	c, p := rc.c, rc.plan
+	pr, want := p.Number, plannedLabels(p)
+
+	cur, err := rc.currentPR(ctx)
 	if err != nil {
 		return "", err
 	}
-	c, err := s.watched(repo)
+
+	err = rc.checkLabelTarget(ctx, cur)
 	if err != nil {
 		return "", err
 	}
-	g, err := ClientFor(c)
-	if err != nil {
-		return "", err
-	}
-	st, err := OpenStore(s)
-	if err != nil {
-		return "", err
-	}
-	rc := &runCtx{c: c, g: g, st: st}
-	if !rc.c.DryRun {
-		if err := rc.g.EnsureLabels(ctx, rc.c); err != nil {
+
+	add, remove := c.labelChanges(cur.LabelNames(), want)
+	detail := fmt.Sprintf("add %v, remove %v", add, remove)
+
+	if !c.DryRun {
+		err := rc.g.EnsureLabels(ctx, c)
+		if err != nil {
 			return "", fmt.Errorf("triage: sync labels: %w", err)
 		}
-	}
-	snap, err := Fetch(ctx, rc.c, rc.g, pr)
-	if err != nil {
-		var ae *APIError
-		if errors.As(err, &ae) && ae.Status == 404 {
-			return "", errResult(fmt.Sprintf("PR #%d does not exist in %s", pr, rc.c.Repo))
+
+		err = rc.g.AddLabels(ctx, pr, add)
+		if err != nil {
+			return "", err
 		}
-		return "", err
-	}
-	if snap.PR.State != "open" {
-		return "", errResult(fmt.Sprintf("PR #%d is %s; there is nothing to triage. Report that and stop; finish_triage is not needed.", pr, snap.PR.State))
-	}
-	if row, err := rc.st.PR(ctx, rc.c.Repo, pr); err == nil && row.Status == RoleAwaitingAuthor {
-		snap.PrevAwaitingSince, _ = time.Parse(time.RFC3339, row.AwaitingSince)
-	}
-	var decide DecideFunc
-	if scope.Decide != nil {
-		decide = scope.Decide
-	}
-	prefix := ""
-	if id := kit.ToolCallIDFromContext(ctx); id != "" {
-		prefix = "inspect:" + id
-	}
-	plan, err := Analyze(ctx, rc.c, snap, decide, prefix)
-	if err != nil {
-		return "", err
-	}
-	if err := rc.st.SavePlan(ctx, scope.RunID, plan); err != nil {
-		return "", err
-	}
-	type view struct {
-		*Plan
-		Body          string   `json:"body"`
-		Files         []string `json:"changed_files"`
-		CurrentLabels []string `json:"current_labels"`
-		AreaChoices   []Label  `json:"area_label_choices,omitempty"`
-		TypeChoices   []string `json:"type_label_choices"`
-		Required      []string `json:"required_actions"`
-	}
-	v := view{Plan: plan, Body: truncate(snap.PR.Body, 3000), CurrentLabels: snap.PR.LabelNames(),
-		AreaChoices: rc.c.AreaLabels(), Required: plan.Required()}
-	for _, f := range snap.Files {
-		if len(v.Files) == 50 {
-			v.Files = append(v.Files, fmt.Sprintf("... and %d more", len(snap.Files)-50))
-			break
+
+		for _, r := range remove {
+			err := rc.g.RemoveLabel(ctx, pr, r)
+			if err != nil {
+				return "", err
+			}
 		}
-		v.Files = append(v.Files, f.Filename)
 	}
-	for _, l := range rc.c.TypeLabels() {
-		v.TypeChoices = append(v.TypeChoices, l.Name)
-	}
-	data, err := json.MarshalIndent(v, "", "  ")
-	return string(data), err
+
+	return detail, nil
 }
 
-// SetLabels applies the plan's host labels plus the agent's type and area
-// choices, and removes managed labels that no longer apply. Area labels are
-// only ever added: one a human put on stays.
-func SetLabels(ctx context.Context, runID string, pr int, typ string, areas []string) (string, error) {
-	rc, err := open(ctx, runID, pr)
-	if err != nil {
-		return "", err
-	}
-	c, p := rc.c, rc.plan
-	if typ == "" {
-		typ = p.ProposedType
-	}
-	if l, ok := c.Label(typ); !ok || l.Group != GroupType {
-		return "", errResult(fmt.Sprintf("%q is not a type label; choose one of the type_label_choices", typ))
-	}
-	want := append(slices.Clone(p.HostLabels), typ)
-	for _, a := range areas {
-		if l, ok := c.Label(a); !ok || l.Group != GroupArea {
-			return "", errResult(fmt.Sprintf("%q is not an area label; choose from area_label_choices", a))
+func (rc *runCtx) checkLabelTarget(ctx context.Context, cur *PR) error {
+	p := rc.plan
+	if p.Close != "" {
+		err := rc.checkClosePR(ctx, cur)
+		if err != nil {
+			return err
 		}
-		want = append(want, a)
 	}
-	// Re-read the labels: a human may have changed them since inspect_pr.
-	cur, err := rc.g.GetPR(ctx, pr)
-	if err != nil {
-		return "", err
+	// Don't apply a closed-no-issue label after a maintainer linked an issue.
+	if p.Close == CloseNoLinkedIssue {
+		graph, err := rc.g.Graph(ctx, p.Number)
+		if err != nil {
+			return err
+		}
+
+		err = rc.checkLinkedIssue(ctx, closureSnapshot(cur, graph))
+		if err != nil {
+			return err
+		}
 	}
-	have := cur.LabelNames()
+
+	return nil
+}
+
+func (c *Config) labelChanges(have, want []string) ([]string, []string) {
 	var add, remove []string
+
 	for _, w := range want {
 		if !slices.Contains(have, w) && !slices.Contains(add, w) {
 			add = append(add, w)
 		}
 	}
+
 	for _, h := range have {
 		l, ok := c.Label(h)
 		// Area labels and the duplicate label are only ever added: a human
@@ -212,195 +189,331 @@ func SetLabels(ctx context.Context, runID string, pr int, typ string, areas []st
 		if !ok || !c.Managed(h) || l.Group == GroupArea || l.Role == RoleDuplicate || slices.Contains(want, h) {
 			continue
 		}
+
 		remove = append(remove, h)
 	}
-	detail := fmt.Sprintf("add %v, remove %v", add, remove)
-	if len(add) == 0 && len(remove) == 0 {
-		if acts, err := rc.st.Actions(ctx, runID); err == nil && acts[ActionLabels] {
-			return fmt.Sprintf("Labels on #%d are already set; nothing changed. Do not call set_labels again.", pr) + rc.next(ctx, runID), nil
-		}
-	}
-	if !c.DryRun {
-		if err := rc.g.AddLabels(ctx, pr, add); err != nil {
-			return "", err
-		}
-		for _, r := range remove {
-			if err := rc.g.RemoveLabel(ctx, pr, r); err != nil {
-				return "", err
-			}
-		}
-	}
-	if err := rc.st.RecordAction(ctx, runID, ActionLabels, detail, c.DryRun); err != nil {
-		return "", err
-	}
-	return dry(c, "Labels on #%d: %s.", pr, detail) + rc.next(ctx, runID), nil
+
+	return add, remove
 }
 
-// ClosePR posts the configured close comment, plus an optional note from
-// the agent, and closes the PR. The plan must call for this close.
-func ClosePR(ctx context.Context, runID string, pr int, reason, note string) (string, error) {
-	rc, err := open(ctx, runID, pr)
+// Check the policy and PR fields before applying a closed label.
+func (rc *runCtx) checkClosePR(ctx context.Context, cur *PR) error {
+	c, p, g := rc.c, rc.plan, rc.g
+	if cur.Draft != p.Draft || c.exemptAuthor(cur) {
+		return fmt.Errorf("%w: PR changed or is exempt from closure", errActionRefused)
+	}
+
+	for _, label := range cur.LabelNames() {
+		if containsFold(c.ExemptLabels, label) {
+			return fmt.Errorf("%w: PR now has exempt label %q", errActionRefused, label)
+		}
+	}
+
+	self, err := g.Self(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
+
+	key, _, _ := strings.Cut(p.Fingerprint, ":")
+	if key != activityKey(c, self, cur) {
+		return fmt.Errorf("%w: PR or policy changed since planning; refusing to close", errActionRefused)
+	}
+
+	return nil
+}
+
+func (rc *runCtx) checkLinkedIssue(ctx context.Context, snap *Snapshot) error {
 	c, p := rc.c, rc.plan
-	if p.Close == "" {
-		return "", errResult("the plan does not close this PR; closing is refused")
+	if p.Close == CloseNoLinkedIssue {
+		if !c.LinkedIssue.Enabled || snap.PR.Draft {
+			return fmt.Errorf("%w: linked issue rule no longer applies", errActionRefused)
+		}
+
+		var fresh Plan
+
+		err := linkedIssue(ctx, c, snap, &fresh)
+		if err != nil {
+			return err
+		}
+
+		if fresh.Close != p.Close {
+			return fmt.Errorf("%w: PR now has a linked issue", errActionRefused)
+		}
 	}
-	if reason != p.Close {
-		return "", errResult(fmt.Sprintf("the plan closes this PR as %q, not %q", p.Close, reason))
+
+	return nil
+}
+
+// A linked issue can change without a new commit or even a body edit.
+// Revalidate before both the public explanation and the closing PATCH.
+func (rc *runCtx) checkClose(ctx context.Context, cur *PR) error {
+	err := rc.checkClosePR(ctx, cur)
+	if err != nil {
+		return err
 	}
-	if len(note) > 1000 {
-		return "", errResult("note must be at most 1000 characters")
+
+	c, p, g := rc.c, rc.plan, rc.g
+
+	graph, err := g.Graph(ctx, p.Number)
+	if err != nil {
+		return err
 	}
-	body := p.CloseComment
-	if strings.TrimSpace(note) != "" {
-		body = strings.TrimSpace(note) + "\n\n" + body
+
+	snap := closureSnapshot(cur, graph)
+
+	err = rc.checkLinkedIssue(ctx, snap)
+	if err != nil {
+		return err
 	}
+
+	self, err := g.Self(ctx)
+	if err != nil {
+		return err
+	}
+
+	activity, err := lightFingerprint(ctx, c, g, self, cur)
+	if err != nil {
+		return err
+	}
+
+	snap.PendingRuns, err = g.PendingApprovalRuns(ctx, p.HeadSHA)
+	if err != nil {
+		return err
+	}
+
+	snap.Merge, err = FetchMergeState(ctx, g, cur)
+	if err != nil {
+		return err
+	}
+
+	if snap.combinedFingerprint(c, activity) != p.Fingerprint {
+		return fmt.Errorf("%w: PR activity changed since planning; refusing to close", errActionRefused)
+	}
+
+	return nil
+}
+
+func (rc *runCtx) closeAlreadyDone(ctx context.Context, cur *PR, marker string) (bool, error) {
+	p := rc.plan
+	if cur.Number != p.Number || cur.Head.SHA != p.HeadSHA {
+		return false, fmt.Errorf("%w: PR head changed since planning", errActionRefused)
+	}
+	// The PATCH may have succeeded before the action could be recorded.
+	if cur.State == "closed" && cur.MergedAt == nil && !p.DryRun {
+		posted, err := rc.hasComment(ctx, marker)
+		if err != nil {
+			return false, err
+		}
+
+		if posted {
+			return true, nil
+		}
+	}
+
+	if cur.State != prOpen {
+		return false, fmt.Errorf("%w: PR is no longer open", errActionRefused)
+	}
+
+	return false, nil
+}
+
+func (rc *runCtx) closePR(ctx context.Context) error {
+	p := rc.plan
+
 	marker := MarkerClosePromotional
 	if p.Close == CloseNoLinkedIssue {
 		marker = MarkerCloseNoIssue
 	}
-	if !c.DryRun {
-		if err := rc.commentOnce(ctx, pr, marker, body); err != nil {
-			return "", err
-		}
-		if err := rc.g.Close(ctx, pr); err != nil {
-			return "", err
-		}
+
+	cur, err := rc.g.GetPR(ctx, p.Number)
+	if err != nil {
+		return err
 	}
-	if err := rc.st.RecordAction(ctx, runID, ActionClose, reason, c.DryRun); err != nil {
-		return "", err
+
+	done, err := rc.closeAlreadyDone(ctx, cur, marker)
+	if done || err != nil {
+		return err
 	}
-	return dry(c, "Closed #%d (%s) with comment:\n%s", pr, reason, body) + rc.next(ctx, runID), nil
+
+	err = rc.checkClose(ctx, cur)
+	if err != nil {
+		return err
+	}
+
+	if p.DryRun {
+		return nil
+	}
+
+	err = rc.commentOnce(ctx, marker, p.CloseComment)
+	if err != nil {
+		return err
+	}
+
+	return rc.finalizeClose(ctx)
 }
 
-// ApproveCI approves the plan's pending workflow runs, after checking each
-// one still waits for approval on the same head commit.
-func ApproveCI(ctx context.Context, runID string, pr int) (string, error) {
-	rc, err := open(ctx, runID, pr)
+func (rc *runCtx) finalizeClose(ctx context.Context) error {
+	p := rc.plan
+
+	cur, err := rc.currentPR(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
+
+	err = rc.checkClose(ctx, cur)
+	if err != nil {
+		return err
+	}
+	// The fingerprint check takes several requests. Re-read the head and
+	// exemption labels immediately before the unconditional PATCH.
+	cur, err = rc.currentPR(ctx)
+	if err != nil {
+		return err
+	}
+
+	err = rc.checkClosePR(ctx, cur)
+	if err != nil {
+		return err
+	}
+
+	return rc.g.Close(ctx, p.Number)
+}
+
+func (rc *runCtx) approveCI(ctx context.Context) (string, error) {
 	c, p := rc.c, rc.plan
-	if len(p.ApproveRuns) == 0 {
-		return "", errResult("the plan approves no CI runs; approval is refused")
-	}
-	cur, err := rc.g.GetPR(ctx, pr)
-	if err != nil {
-		return "", err
-	}
-	if cur.Head.SHA != p.HeadSHA {
-		return "", errResult("new commits arrived since inspect_pr; call inspect_pr again before approving")
-	}
+
 	var done []string
+
 	for _, id := range p.ApproveRuns {
+		_, err := rc.currentPR(ctx)
+		if err != nil {
+			return "", err
+		}
+
 		run, err := rc.g.GetRun(ctx, id)
 		if err != nil {
 			return "", err
 		}
-		if run.HeadSHA != p.HeadSHA || run.Conclusion != "action_required" && run.Status != "action_required" {
+
+		if run.ID != id || run.HeadSHA != p.HeadSHA || run.Conclusion != actionRequired && run.Status != actionRequired {
 			done = append(done, fmt.Sprintf("%d (%s, skipped: no longer waiting)", id, run.Name))
+
 			continue
 		}
+
 		if !c.DryRun {
-			if err := rc.g.ApproveRun(ctx, id); err != nil {
+			err := rc.g.ApproveRun(ctx, id)
+			if err != nil {
 				return "", err
 			}
 		}
+
 		done = append(done, fmt.Sprintf("%d (%s)", id, run.Name))
 	}
-	detail := strings.Join(done, ", ")
-	if err := rc.st.RecordAction(ctx, runID, ActionApprove, detail, c.DryRun); err != nil {
-		return "", err
-	}
-	return dry(c, "Approved CI runs on #%d: %s.", pr, detail) + rc.next(ctx, runID), nil
+
+	return strings.Join(done, ", "), nil
 }
 
-// Nudge posts one reminder to the PR author. The agent writes the message;
-// the plan must call for a nudge.
-func Nudge(ctx context.Context, runID string, pr int, message string) (string, error) {
-	rc, err := open(ctx, runID, pr)
+func (rc *runCtx) hasComment(ctx context.Context, marker string) (bool, error) {
+	self, err := rc.g.Self(ctx)
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	c, p := rc.c, rc.plan
-	if !p.Nudge {
-		return "", errResult("the plan does not call for a nudge; refused")
+
+	if self == "" {
+		return false, errUnknownBot
 	}
-	message = strings.TrimSpace(message)
-	if message == "" || len(message) > 1500 {
-		return "", errResult("message must be 1 to 1500 characters")
+
+	comments, err := rc.g.IssueComments(ctx, rc.plan.Number)
+	if err != nil {
+		return false, err
 	}
-	if !strings.Contains(message, "@"+p.Author) {
-		message = "@" + p.Author + " " + message
-	}
-	body := message + "\n\n" + MarkerNudge
-	if !c.DryRun {
-		if err := rc.commentOnce(ctx, pr, MarkerNudge, body); err != nil {
-			return "", err
+
+	var since time.Time
+	if marker == MarkerNudge && rc.plan.AwaitingSince != "" {
+		since, err = time.Parse(time.RFC3339, rc.plan.AwaitingSince)
+		if err != nil {
+			return false, fmt.Errorf("parse wait start: %w", err)
 		}
 	}
-	if err := rc.st.RecordAction(ctx, runID, ActionNudge, message, c.DryRun); err != nil {
-		return "", err
-	}
-	return dry(c, "Nudged #%d:\n%s", pr, message) + rc.next(ctx, runID), nil
+
+	return containsMarker(comments, self, marker, since)
 }
 
-// FlagDuplicate posts the configured possible-duplicate comment, with an
-// optional note from the agent. The plan must have found duplicates.
-func FlagDuplicate(ctx context.Context, runID string, pr int, note string) (string, error) {
-	rc, err := open(ctx, runID, pr)
-	if err != nil {
-		return "", err
-	}
-	c, p := rc.c, rc.plan
-	if p.DuplicateComment == "" {
-		return "", errResult("the plan flags no duplicate comment; refused")
-	}
-	if len(note) > 800 {
-		return "", errResult("note must be at most 800 characters")
-	}
-	body := p.DuplicateComment
-	if n := strings.TrimSpace(note); n != "" {
-		body = n + "\n\n" + body
-	}
-	if !c.DryRun {
-		if err := rc.commentOnce(ctx, pr, MarkerDuplicate, body); err != nil {
-			return "", err
+func containsMarker(comments []Comment, self, marker string, since time.Time) (bool, error) {
+	for _, cm := range comments {
+		if strings.EqualFold(cm.User.Login, self) && strings.Contains(cm.Body, marker) && !cm.CreatedAt.Before(since) {
+			return true, nil
 		}
 	}
-	if err := rc.st.RecordAction(ctx, runID, ActionDupe, fmt.Sprint(p.DuplicateOf), c.DryRun); err != nil {
-		return "", err
+	// IssueComments reads at most ten pages. Never assume a marker is
+	// absent when the conversation might have been truncated.
+	const maxIssueComments = 1000
+	if len(comments) >= maxIssueComments {
+		return false, errLongConversation
 	}
-	return dry(c, "Flagged #%d as a possible duplicate of %v:\n%s", pr, p.DuplicateOf, body) + rc.next(ctx, runID), nil
+
+	return false, nil
+}
+
+func (rc *runCtx) commentOnce(ctx context.Context, marker, body string) error {
+	if rc.c.DryRun {
+		return nil
+	}
+
+	posted, err := rc.hasComment(ctx, marker)
+	if err != nil || posted {
+		return err
+	}
+
+	err = rc.checkCommentTarget(ctx, marker)
+	if err != nil {
+		return err
+	}
+
+	if !strings.Contains(body, marker) {
+		body = strings.TrimSpace(body) + "\n\n" + marker
+	}
+
+	return rc.g.Comment(ctx, rc.plan.Number, body)
 }
 
 // Finish records the triage as done once every required action is recorded.
-func Finish(ctx context.Context, runID string, pr int, summary string) (string, error) {
-	rc, err := open(ctx, runID, pr)
+func (s *Settings) Finish(ctx context.Context, runID string, pr int, summary string) (string, error) {
+	rc, err := s.open(ctx, runID, pr)
 	if err != nil {
 		return "", err
 	}
+
 	missing, err := Missing(ctx, rc.st, runID, rc.plan)
 	if err != nil {
 		return "", err
 	}
+
 	if len(missing) > 0 {
-		return "", errResult("required actions not done yet: " + strings.Join(missing, ", "))
+		return "", fmt.Errorf("%w: required actions not done yet: %s", errActionRefused, strings.Join(missing, ", "))
 	}
+
 	acts, err := rc.st.Actions(ctx, runID)
 	if err != nil {
 		return "", err
 	}
-	summary = truncate(strings.TrimSpace(summary), 2000)
-	if err := rc.st.FinishTriage(ctx, rc.plan, summary, rc.c.DryRun, acts[ActionNudge]); err != nil {
+
+	const maxSummaryLength = 2000
+
+	summary = truncate(strings.TrimSpace(summary), maxSummaryLength)
+
+	err = rc.st.FinishTriage(ctx, rc.plan, summary, rc.c.DryRun, acts[ActionNudge])
+	if err != nil {
 		return "", err
 	}
-	if err := rc.st.RecordAction(ctx, runID, ActionFinish, summary, rc.c.DryRun); err != nil {
+
+	err = rc.st.RecordAction(ctx, runID, ActionFinish, summary, rc.c.DryRun)
+	if err != nil {
 		return "", err
 	}
-	return dry(rc.c, "Triage of #%d recorded.", pr), nil
+
+	return summary, nil
 }
 
 // Missing returns the plan's required actions that the run has not recorded.
@@ -409,64 +522,48 @@ func Missing(ctx context.Context, st *Store, runID string, p *Plan) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+
 	var out []string
+
 	for _, r := range p.Required() {
 		if !acts[r] {
 			out = append(out, r)
 		}
 	}
+
 	return out, nil
 }
 
-// actionTools names the tool that records each action.
-var actionTools = map[string]string{
-	ActionLabels: "set_labels", ActionClose: "close_pr", ActionApprove: "approve_ci",
-	ActionNudge: "nudge_author", ActionDupe: "flag_duplicate",
+func (c *Config) exemptAuthor(pr *PR) bool {
+	return IsBot(pr.User.Login, pr.User.Type) ||
+		containsFold(c.ExemptAuthors, pr.User.Login) ||
+		((c.ExemptMaintainers == nil || *c.ExemptMaintainers) &&
+			c.IsMaintainer(pr.User.Login, pr.AuthorAssociation))
 }
 
-// next tells the model what is left, so it moves on instead of repeating a
-// finished action. Smaller chat models otherwise call the same tool again.
-func (rc *runCtx) next(ctx context.Context, runID string) string {
-	missing, err := Missing(ctx, rc.st, runID, rc.plan)
-	if err != nil {
-		return ""
-	}
-	if len(missing) == 0 {
-		return "\n\nAll required actions are done. Call finish_triage now."
-	}
-	tools := make([]string, len(missing))
-	for i, m := range missing {
-		tools[i] = actionTools[m]
-	}
-	return "\n\nStill required: " + strings.Join(tools, ", ") + ", then finish_triage."
-}
-
-// commentOnce posts body unless the bot already left a comment with marker
-// since the PR's head commit was checked, so a retried action does not post
-// twice.
-func (rc *runCtx) commentOnce(ctx context.Context, pr int, marker, body string) error {
-	self, err := rc.g.Self(ctx)
+func (rc *runCtx) checkCommentTarget(ctx context.Context, marker string) error {
+	cur, err := rc.currentPR(ctx)
 	if err != nil {
 		return err
 	}
-	comments, err := rc.g.IssueComments(ctx, pr)
-	if err != nil {
-		return err
+
+	if marker == MarkerNudge && cur.User.Login != rc.plan.Author {
+		return fmt.Errorf("%w: PR author changed since planning", errActionRefused)
 	}
-	for _, cm := range comments {
-		if cm.User.Login == self && strings.Contains(cm.Body, marker) {
-			if marker != MarkerNudge || rc.plan.AwaitingSince == "" || cm.CreatedAt.UTC().Format(time.RFC3339) >= rc.plan.AwaitingSince {
-				return nil
-			}
+
+	if marker == MarkerClosePromotional || marker == MarkerCloseNoIssue {
+		err := rc.checkClosePR(ctx, cur)
+		if err != nil {
+			return err
 		}
 	}
-	return rc.g.Comment(ctx, pr, body)
+
+	return nil
 }
 
-func dry(c *Config, format string, args ...any) string {
-	msg := fmt.Sprintf(format, args...)
-	if c.DryRun {
-		return "DRY RUN, nothing was written. Would have done: " + msg
-	}
-	return msg
+func closureSnapshot(pr *PR, graph *PRGraph) *Snapshot {
+	s := new(Snapshot)
+	s.PR, s.Graph = pr, graph
+
+	return s
 }

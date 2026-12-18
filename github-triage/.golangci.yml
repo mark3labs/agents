@@ -1,0 +1,54 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - canonicalheader
+    - gosec
+    - ireturn
+    - lll
+    - mnd
+    - nilnil
+    - nlreturn
+    - noinlineerr
+    - paralleltest
+    - wsl_v5
+    - contextcheck
+    - cyclop
+    - errorlint
+    - exhaustive
+    - exhaustruct_v5
+    - funlen
+    - gochecknoglobals
+    - goconst
+    - nonamedreturns
+    - prealloc
+    - whitespace
+    - funcorder
+    - gocognit
+    - nestif
+    - recvcheck
+    - usestdlibvars
+    - wrapcheck
+    - depguard
+    - embeddedstructfieldcheck
+    - err113
+    - errname
+    - forcetypeassert
+    - musttag
+    - noctx
+    - revive
+    - sqlclosecheck
+  settings:
+    depguard:
+      rules:
+        main:
+          files: ["$all"]
+          allow:
+            - $gostd
+            - github-triage/internal/
+            - github.com/mark3labs/bonnie
+            - github.com/mark3labs/kit/pkg/kit$
+            - gopkg.in/yaml.v3$
+            - modernc.org/sqlite$
+formatters:
+  enable: [gofmt]

@@ -19,30 +19,22 @@ On every PR it:
 
 ## How it works
 
-```
-every 10 min ──► poll each repo: list open PRs, compare with saved state
-                   │
-                   │  only PRs that are new, have new human activity,
-                   │  new CI results or merge conflicts, or a nudge due
-                   ▼
-                 one agent run per PR
-                   1. inspect_pr   fetch the PR, ask the decision model,
-                                   apply the rules → a plan
-                   2. set_labels   ┐
-                   3. close_pr     │ carry out the plan
-                   4. approve_ci   │ (each tool refuses anything
-                   5. nudge_author │  the plan doesn't allow)
-                   6. flag_duplicate ┘
-                   7. finish_triage  save "triaged" so the next poll skips it
-```
+BONNIE schedules one Go worker per due PR. No chat model or conversational
+agent executes actions. The worker:
 
-The rules are enforced in code, not left to the chat model. The model can't
-close a PR, approve CI or nudge anyone unless the plan says to. Its job is
-picking the type and area labels and writing the human-readable messages.
+1. Fetches the PR and checks the repository's rules.
+2. Batches any semantic questions into **at most one decision request**.
+3. Applies thresholds and saves a plan to SQLite before acting on the PR.
+4. Applies labels, then closes the PR or processes CI approval, an author
+   reminder and a duplicate notice, in that order, as required by the plan.
+5. Records completion only after all required actions succeed. Interrupted
+   runs reuse their saved plan and skip actions already recorded.
 
-**Decisions.** The yes/no and multiple-choice judgments use BONNIE's
-[decision API](https://go-bonnie.dev/guides/decisions), which is cheap, fast
-and journalled:
+Messages come from configured comments and Go templates, not generated prose.
+A changed head stops stale writes. Before closing, the worker also checks
+exemptions, activity and issue links again.
+
+**Decisions.** The worker asks typed questions via BONNIE and Kit:
 
 | Question | Used for |
 | --- | --- |
@@ -52,21 +44,28 @@ and journalled:
 | Could running this in CI be harmful? Is it obfuscated? | Approve CI only if both are below 0.10 |
 | Does this PR make the same change as earlier PR #N? | "status: duplicate" at P ≥ 0.80 |
 
-All of a PR's questions go to the decision model in a single call, so
-each triaged PR costs one decision request. Merge conflicts and CI results
-come straight from GitHub, with no model involved.
+**Replay.** The SQLite database (`.bonnie/triage.db` by default) caches
+validated answers by SHA-256 of the decision model ID, state, ordered
+questions/options and provider options, not by run ID or commit alone.
+Identical requests across restarts and dry-to-live transitions reuse the
+full-precision scores. Policy thresholds and nudge timing are evaluated
+again on fresh runs. Cache hits and runs without questions need no inference.
+A new input can produce different scores. Use a versioned model ID; a provider
+change behind the same ID does not invalidate cached results.
 
-**State.** A small SQLite file (`.bonnie/triage.db`) remembers what each PR
-looked like when it was last triaged: its commit, its comments and reviews, its
-CI result and whether it merges cleanly. The bot's own labels and comments don't
-count as changes, so it never re-triages itself.
+**Upgrading.** The old top-level `model` field is ignored; remove it and any
+`--model` flag. Only the decision provider needs credentials. Add `paths` to
+area labels you want applied automatically. The new fingerprint format will
+make existing open PRs due once. Keep `dry_run: true` for the first poll and
+review results before enabling writes. The existing database is upgraded on
+open. It contains PR metadata, plans and actions; protect it like the journal.
 
 ## Quick start
 
 You need Go and the [BONNIE CLI](https://go-bonnie.dev/installation), a GitHub
 token for the repository (see [Token](#token)), and an API key for the
-provider that serves your models. The defaults are on
-[OpenRouter](https://openrouter.ai); any provider BONNIE supports works (see
+decision model provider. The default is on
+[OpenRouter](https://openrouter.ai); use a provider that supports typed decisions (see
 [Configuration](#configuration)).
 
 ```sh
@@ -89,7 +88,7 @@ cd agents/github-triage
    ```sh
    cp .env.example .env
    # GITHUB_TOKEN=...        see "Token" below
-   # OPENROUTER_API_KEY=...  or your provider's key, for the models in triage.yaml
+   # OPENROUTER_API_KEY=...  or your provider's key, for the decision model in triage.yaml
    ```
 
 3. **Build and run:**
@@ -103,7 +102,7 @@ cd agents/github-triage
 
    ```sh
    ./github-triage runs                       # one run per triaged PR
-   ./github-triage runs show <run-id>         # what one run did, step by step
+   ./github-triage runs show <run-id>         # decision on a miss and action summary
    ```
 
    `runs` reads the journal directly, so it works whether or not the agent is
@@ -137,7 +136,6 @@ commented. The ones you're most likely to change:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `model` | `openrouter/deepseek/deepseek-v4.1-flash-1017` | Chat model that carries out the plan and writes comments |
 | `decision_model` | `openrouter/typesafe/jev-1.14` | Decision model for the typed questions |
 | `poll_cron` | `*/10 * * * *` | How often to poll (UTC) |
 | `dry_run` | `true` | Write nothing to GitHub |
@@ -172,7 +170,7 @@ An entry is a name, or a mapping with `repo:` and the settings that differ for
 that repository. The rest of `triage.yaml` is shared: it applies to each
 repository unless its entry says otherwise.
 
-- Any setting can go in an entry except `model`, `decision_model`,
+- Any setting can go in an entry except `decision_model`,
   `poll_cron` and `state_path`, which belong to the whole agent.
 - In a section such as `ci:` or `promotional:`, an entry changes only the keys
   it names.
@@ -190,22 +188,26 @@ and a poll with nothing else to start fails with it, so it shows in
 replaces the list in the file. A repository it names that has an entry under
 `repos` keeps that entry's settings.
 
-**Models.** `model` and `decision_model` are `provider/model` strings, and
-each needs its provider's key in the environment. They don't have to share a
-provider, but the decision model must come from one that serves decision
-models: OpenRouter, Vercel's AI Gateway, Cloudflare Workers AI, or a local
-Ollama. So you can move the chat model to, say, Anthropic and keep
-`decision_model` on OpenRouter. `kit update-models` refreshes the list of
-decision models BONNIE knows about.
+**Decision model.** `decision_model` is a `provider/model` string. Use a
+supported decision model on OpenRouter, Vercel AI Gateway, Cloudflare Workers
+AI or local Ollama. `kit update-models` refreshes the available models.
 
 ### Default labels
 
 The defaults use a `type: …`, `area: …`, `status: …`, `triage: …` naming
 scheme. Labels that already exist in the repo are used as they are; missing
 ones are created on the first run that isn't a dry run. There are no area
-labels by default: add your project's areas in the `area` group, with a
-description that says which code each covers, since that's what the agent
-goes by.
+labels by default. Add entries like these to the existing `labels` list:
+
+```yaml
+  - {name: "area: api", group: area, paths: ["api/**"]}
+  - {name: "area: docs", group: area, paths: ["docs/**", "**/*.md"]}
+```
+
+Any matching changed file adds the area; existing areas are never removed.
+`**` matches zero or more path segments. An existing configured type wins
+(first in configuration order if several are present). Otherwise the worker
+uses the sole configured type or asks the decision model to choose one.
 
 ### Renaming labels
 
@@ -290,8 +292,7 @@ The agent serves no HTTP API by default: it only polls GitHub, so nothing
 needs to reach it, and no port is opened. The schedule clock still runs, and
 `runs` still works, because it reads the journal directly.
 
-`bonnie dev`, `chat` and `schedules` (including triggering a poll by hand) need
-the API. For local work, turn it on with `TRIAGE_HTTP_API=true`:
+Manual schedule triggers need the API. Chat is disabled. For local work, turn it on with `TRIAGE_HTTP_API=true`:
 
 ```sh
 TRIAGE_HTTP_API=true ./github-triage --addr 127.0.0.1:8080
@@ -357,28 +358,22 @@ sudo loginctl enable-linger "$USER"   # keep it running after you log out
 ## Project layout
 
 ```
-main.go               schedule, models, completion check
-instructions.md       the agent's system prompt
+main.go               scheduler and host worker registration
 triage.yaml           configuration and label set
 deploy/               sample systemd unit
-internal/triage/      the rules, GitHub client, state store
-tools/<name>/         the seven tools the agent calls (thin wrappers)
+internal/triage/      Go worker, policy, decision cache, GitHub client and executor
 ```
 
 ## Development
 
 ```sh
-go test ./...                    # rule tests, using a fake decision model
-TRIAGE_HTTP_API=true bonnie dev                   # hot-reload with a terminal UI
-TRIAGE_HTTP_API=true bonnie dev --schedule-clock  # same, with polling on
+go test -race ./...  # fake decision model, temporary SQLite, mock GitHub
+go vet ./...
+bonnie build
 ```
 
-`bonnie dev` talks to the agent over its HTTP API, so it needs
-`TRIAGE_HTTP_API=true`.
-
-When you change the rules or the instructions in a meaningful way, bump
-`Revision` in `main.go`. BONNIE then won't finish an old poll under the new
-rules.
+When changing the policy or dispatch format, bump the schedule revision
+in `main.go` so BONNIE will not finish an old poll under new rules.
 
 ## Limits worth knowing
 
@@ -388,13 +383,16 @@ rules.
 - Each poll starts at most `max_prs_per_poll` (default 10) runs, so a large
   backlog drains over several polls.
 - CI results and merge conflicts don't change a PR's "last updated" time, so
-  every poll reads them for every open PR: about three API calls per open PR.
-  With 100 open PRs and a 10-minute poll, that's roughly 1,800 of the token's
+  every poll reads them for every open PR: about three REST calls per PR.
+  It also checks thread and issue state via GraphQL per PR and normally makes
+  one pending-workflow query per repository.
+  With 100 open PRs and a 10-minute poll, the REST checks alone use about 1,800 of the token's
   5,000 calls per hour. Open PRs in every watched repository count together.
 - With the API off (the default) there's no way to trigger a poll by hand;
   the next one runs on the cron. See [HTTP API](#http-api).
-- Questions to a human are switched off. These are background runs, and a run
-  waiting on an answer would block every later poll.
+- The decision cache has no automatic expiry. To force a fresh assessment,
+  stop the worker, back up the database, and clear `decision_cache`. This
+  does not itself make unchanged PRs due.
 - Comments and closes are safe to retry: before posting, it checks for its own
   hidden marker comment. GitHub delivery is still at least once, not exactly
   once.
